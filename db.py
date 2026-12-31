@@ -18,7 +18,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
@@ -36,6 +36,9 @@ _MUSIC_HISTORY_INDEX = 'CREATE INDEX music_history_recent ON music_history(chat_
 _SCHEDULE_EVENTS_TABLE = '''CREATE TABLE schedule_events (
     chat_id INTEGER NOT NULL, action TEXT NOT NULL, day TEXT NOT NULL,
     done_at TEXT NOT NULL, PRIMARY KEY (chat_id, action, day))'''
+_ALLOWED_LINK_DOMAINS_TABLE = '''CREATE TABLE allowed_link_domains (
+    chat_id INTEGER NOT NULL, domain TEXT NOT NULL, added_by INTEGER,
+    added_at TEXT NOT NULL, PRIMARY KEY (chat_id, domain))'''
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -76,6 +79,7 @@ _SCHEMA = (
     _MUSIC_HISTORY_TABLE,
     _MUSIC_HISTORY_INDEX,
     _SCHEDULE_EVENTS_TABLE,
+    _ALLOWED_LINK_DOMAINS_TABLE,
 )
 
 
@@ -123,6 +127,12 @@ class Database:
                     conn.execute('PRAGMA user_version = 4')
                     version = 4
                     logger.info('База данных обновлена до версии 4')
+                if app == _APPLICATION_ID and version == 4:
+                    # v4 → v5: белый список доменов для ссылок по чатам.
+                    conn.execute(_ALLOWED_LINK_DOMAINS_TABLE)
+                    conn.execute('PRAGMA user_version = 5')
+                    version = 5
+                    logger.info('База данных обновлена до версии 5')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -394,5 +404,27 @@ class Database:
         rows = self._query(chat_id, '''SELECT filename, MAX(played_at) AS last_played FROM music_history
             WHERE chat_id = ? AND kind = ? GROUP BY filename''', kind).fetchall()
         return {row['filename']: row['last_played'] for row in rows}
+
+    # ========================================================
+    # БЕЛЫЙ СПИСОК ДОМЕНОВ ДЛЯ ССЫЛОК
+    # ========================================================
+
+    async def add_allowed_domain(self, chat_id: int, domain: str,
+                                 added_by: Optional[int] = None) -> bool:
+        result = self._query(chat_id, '''INSERT OR IGNORE INTO allowed_link_domains
+            (chat_id, domain, added_by, added_at) VALUES (?, ?, ?, ?)''',
+                             domain, added_by, _now())
+        return result.rowcount > 0
+
+    async def remove_allowed_domain(self, chat_id: int, domain: str) -> bool:
+        result = self._query(chat_id,
+                             'DELETE FROM allowed_link_domains WHERE chat_id = ? AND domain = ?',
+                             domain)
+        return result.rowcount > 0
+
+    async def get_allowed_domains(self, chat_id: int) -> list:
+        rows = self._query(chat_id, '''SELECT domain FROM allowed_link_domains
+            WHERE chat_id = ? ORDER BY domain''').fetchall()
+        return [row['domain'] for row in rows]
 
     get_mute_logs = get_mute_log

@@ -344,6 +344,37 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         logs = await self.db.get_moderation_logs(A)
         self.assertEqual([row['action'] for row in logs[:2]], ['LINK_BLOCK', 'LINK_BLOCK'])
 
+    async def test_owner_can_whitelist_whole_domain_for_links(self):
+        self.config['moderation'] = {'links': {'allow': False}}
+        denied = await self.say('/allowlink example.com', A, GUEST)
+        self.assertIn('владельц', denied.lower())
+        self.assertEqual(await self.db.get_allowed_domains(A), [])
+
+        reply = await self.say('/allowlink https://Example.com/path', A, OWNER)
+        self.assertIn('example.com', reply)
+        self.assertEqual(await self.db.get_allowed_domains(A), ['example.com'])
+
+        before = len(self.api.methods('deleteMessage'))
+        await self.say('Ссылка https://example.com/page', A, GUEST)
+        await self.say('Ссылка https://sub.example.com/page', A, GUEST)
+        self.assertEqual(len(self.api.methods('deleteMessage')), before)
+
+        msg = self.message('Ссылка https://notexample.com/page', A, GUEST)
+        await self.feed(message=msg)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, msg.message_id), deleted)
+        logs = await self.db.get_moderation_logs(A)
+        self.assertEqual(logs[0]['action'], 'LINK_BLOCK')
+
+        listed = await self.say('/linkdomains', A, OWNER)
+        self.assertIn('example.com', listed)
+        removed = await self.say('/unallowlink EXAMPLE.COM', A, OWNER)
+        self.assertIn('убран', removed)
+        blocked = self.message('Ссылка https://example.com/page', A, GUEST)
+        await self.feed(message=blocked)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, blocked.message_id), deleted)
+
     async def test_automatic_channel_post_is_unpinned(self):
         channel = types.Chat(id=-1001505567651, type='channel', title='Кольцо Соломона', username='aj_times')
         msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), sender_chat=channel,

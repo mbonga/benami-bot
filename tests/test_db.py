@@ -291,3 +291,30 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
         state = await self.db.get_chat_lock(A)
         self.assertEqual(state['locked'], 0)
         self.assertIsNone(state['saved_permissions'])
+
+    async def test_v4_database_migrates_allowed_link_domains_table(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v4.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 4')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                await db.add_allowed_domain(A, 'example.com', added_by=USER)
+                self.assertEqual(await db.get_allowed_domains(A), ['example.com'])
+            finally:
+                await db.close()
+
+    async def test_allowed_domains_are_per_chat_and_deduplicated(self):
+        self.assertTrue(await self.db.add_allowed_domain(A, 'example.com', added_by=USER))
+        self.assertFalse(await self.db.add_allowed_domain(A, 'example.com', added_by=USER))
+        await self.db.add_allowed_domain(B, 'other.org', added_by=USER)
+        self.assertEqual(await self.db.get_allowed_domains(A), ['example.com'])
+        self.assertEqual(await self.db.get_allowed_domains(B), ['other.org'])
+        self.assertTrue(await self.db.remove_allowed_domain(A, 'example.com'))
+        self.assertFalse(await self.db.remove_allowed_domain(A, 'example.com'))
+        self.assertEqual(await self.db.get_allowed_domains(A), [])
+        self.assertEqual(await self.db.get_allowed_domains(B), ['other.org'])

@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandObject
 
 from .access import is_guard
 from .cleanup import delete_later
+from .link_domains import clean_url, extract_urls, host_allowed, url_host
 from .targets import resolve_username
 
 router = Router()
@@ -251,6 +252,18 @@ def _has_profanity(text: str, settings: dict) -> bool:
     return any(word and word.casefold() in text.casefold() for word in settings.get("words", []))
 
 
+async def _has_disallowed_links(db, chat_id: int, text: str, entities) -> bool:
+    urls = extract_urls(text, entities)
+    if not urls:
+        return False
+    allowed = await db.get_allowed_domains(chat_id)
+    for raw in urls:
+        host = url_host(clean_url(raw))
+        if host is None or not host_allowed(host, allowed):
+            return True
+    return False
+
+
 @router.message(F.chat.type.in_(GROUP_TYPES), F.is_automatic_forward)
 async def unpin_channel_post(message: types.Message, bot: Bot, config):
     """Автоматически откреплять новые записи канала в привязанном чате."""
@@ -279,9 +292,8 @@ async def message_moderation(message: types.Message, bot: Bot, db, config):
     frequent = _frequency.exceeded(key, now, 60, per_minute)
     if burst:
         action, reason, notice = "SPAM", "Превышен лимит за окно", "я убрал твоё сообщение. Не спеши, дай другим высказаться."
-    elif settings.get("links", {}).get("allow") is False and (
-        re.search(r"https?://", text, re.IGNORECASE) or any(e.type in {"url", "text_link"} for e in entities)
-    ):
+    elif (settings.get("links", {}).get("allow") is False
+          and await _has_disallowed_links(db, message.chat.id, text, entities)):
         action, reason, notice = "LINK_BLOCK", "Запрещённая ссылка", "я убрал твою ссылку. Здесь ссылки не разрешены."
     elif _has_profanity(text, settings.get("profanity", {})):
         action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."

@@ -13,6 +13,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemo
 from .access import is_guard
 from .cleanup import delete_later
 from .group_schedule import load_schedule_settings, lock_group, unlock_group
+from .link_domains import normalize_domain
 from .targets import resolve_username
 
 router = Router()
@@ -345,6 +346,48 @@ async def cmd_unlock(message: types.Message, bot: Bot, db, config):
         return await _say(message, "Не смог открыть группу. Проверь мои права в группе.")
 
 
+@router.message(Command("allowlink"))
+async def cmd_allowlink(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config, owner=True):
+        return
+    args = (command.args or "").strip().split()
+    if not args:
+        return await _say(message, "Использование: /allowlink example.com — разрешить ссылки на домен и все его поддомены.")
+    domain = normalize_domain(args[0])
+    if domain is None:
+        return await _say(message, f"Не похоже на домен: {args[0]}. Пример: /allowlink example.com")
+    added = await db.add_allowed_domain(message.chat.id, domain, added_by=message.from_user.id)
+    if added:
+        return await _say(message, f"✅ Домен {domain} добавлен в белый список ссылок этой группы. Разрешены ссылки на него и его поддомены.")
+    await _say(message, f"Домен {domain} уже есть в белом списке ссылок.")
+
+
+@router.message(Command("unallowlink"))
+async def cmd_unallowlink(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config, owner=True):
+        return
+    args = (command.args or "").strip().split()
+    if not args:
+        return await _say(message, "Использование: /unallowlink example.com — убрать домен из белого списка.")
+    domain = normalize_domain(args[0])
+    if domain is None:
+        return await _say(message, f"Не похоже на домен: {args[0]}. Пример: /unallowlink example.com")
+    if await db.remove_allowed_domain(message.chat.id, domain):
+        return await _say(message, f"✅ Домен {domain} убран из белого списка ссылок этой группы.")
+    await _say(message, f"Домена {domain} нет в белом списке ссылок этой группы.")
+
+
+@router.message(Command("linkdomains"))
+async def cmd_linkdomains(message: types.Message, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config, owner=True):
+        return
+    domains = await db.get_allowed_domains(message.chat.id)
+    if not domains:
+        return await _say(message, "Белый список доменов для ссылок этой группы пуст.")
+    await _say(message, "Разрешённые домены ссылок (включая поддомены):\n" +
+                 "\n".join(f"• {domain}" for domain in domains))
+
+
 LOG_SECTIONS = {"join": "Заявки", "moderation": "Решения стражи", "mute": "Ограничения переписки"}
 ACTIONS = {
     "WARN": "предупреждение", "MUTE": "ограничение переписки", "BAN": "блокировка",
@@ -406,6 +449,9 @@ HELP_TEXT = (
     "Если ты владелец группы:\n"
     "/promote2 ID — сделать администратором группы (удалять сообщения и ограничивать участников) и открыть команды стражи\n"
     "/removepromote2 ID — снять L2 и выданные ботом права администратора\n"
+    "/allowlink example.com — разрешить ссылки на домен и все его поддомены\n"
+    "/unallowlink example.com — убрать домен из белого списка ссылок\n"
+    "/linkdomains — показать разрешённые домены\n"
     "/editrules — изменить правила этой группы"
 )
 
