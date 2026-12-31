@@ -54,11 +54,19 @@ async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db,
         target_id = reply.from_user.id
     else:
         parts = args.split(maxsplit=1)
-        if not parts or not re.fullmatch(r"[1-9][0-9]{0,15}", parts[0]):
-            await message.answer("Ответь на сообщение гостя или укажи его числовой ID. По одному @имени я его не узнаю.", parse_mode=None)
+        first = parts[0] if parts else ""
+        if first.startswith('@') and len(first) > 1:
+            target_id = await db.find_user_by_username(chat_id, first)
+            if target_id is None:
+                await message.answer("Не нашёл этого участника по @имени: Telegram не ищет людей по нику, а в группе я его ещё не видел. Ответь на его сообщение или укажи числовой ID.", parse_mode=None)
+                return None
+            args = parts[1] if len(parts) > 1 else ""
+        elif re.fullmatch(r"[1-9][0-9]{0,15}", first):
+            target_id = int(first)
+            args = parts[1] if len(parts) > 1 else ""
+        else:
+            await message.answer("Ответь на сообщение гостя, укажи его числовой ID или @имя того, кого я уже видел в группе.", parse_mode=None)
             return None
-        target_id = int(parts[0])
-        args = parts[1] if len(parts) > 1 else ""
 
     # В старом сообщении может остаться автор, который уже ушёл или забанен.
     # Особенно важно для /kick: уже выданный бан снимать нельзя.

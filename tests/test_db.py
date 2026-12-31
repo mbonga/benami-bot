@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from db import ADMIN_REFRESH_MARGIN, ADMIN_SYNC_INTERVAL, DEFAULT_RULES, Database
+from db import ADMIN_REFRESH_MARGIN, ADMIN_SYNC_INTERVAL, DEFAULT_RULES, Database, _APPLICATION_ID
 
 
 A, B, USER = -100123, -100456, 77
@@ -181,3 +181,36 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(original, path.read_bytes())
             with self.assertRaises(RuntimeError):
                 await db.is_admin(USER, B)
+
+    async def test_known_users_are_scoped_to_chat_and_match_case_insensitively(self):
+        await self.db.remember_user(USER, 'Xo_ID', A)
+        self.assertEqual(await self.db.find_user_by_username(A, '@xo_id'), USER)
+        self.assertIsNone(await self.db.find_user_by_username(B, '@xo_id'))
+        await self.db.remember_user(555, 'Xo_ID', B)
+        self.assertEqual(await self.db.find_user_by_username(B, '@XO_ID'), 555)
+        self.assertEqual(await self.db.find_user_by_username(A, '@Xo_ID'), USER)
+        await self.db.set_admins([(999, 'guard')], A)
+        self.assertEqual(await self.db.find_user_by_username(A, 'GUARD'), 999)
+        self.assertIsNone(await self.db.find_user_by_username(A, '@ghost'))
+        self.assertIsNone(await self.db.find_user_by_username(A, '@'))
+        await self.db.remember_user(USER, None, A)
+        self.assertEqual(await self.db.find_user_by_username(A, '@Xo_ID'), USER)
+
+    async def test_v1_database_migrates_to_known_users_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v1.db'
+            conn = sqlite3.connect(path)
+            conn.execute('CREATE TABLE rules (chat_id INTEGER PRIMARY KEY, text TEXT NOT NULL, updated_at TEXT NOT NULL)')
+            conn.execute('INSERT INTO rules VALUES (?, ?, ?)', (A, 'старые правила', '2026-01-01T00:00:00+03:00'))
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 1')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                self.assertEqual(await db.get_rules(A), 'старые правила')
+                await db.remember_user(USER, 'Xo_ID', A)
+                self.assertEqual(await db.find_user_by_username(A, '@xo_id'), USER)
+            finally:
+                await db.close()

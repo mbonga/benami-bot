@@ -18,7 +18,11 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+_KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
+    chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+    updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
+_KNOWN_USERS_INDEX = 'CREATE INDEX known_users_name ON known_users(chat_id, username COLLATE NOCASE)'
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -52,6 +56,8 @@ _SCHEMA = (
     'CREATE INDEX join_history ON join_logs(chat_id, created_at DESC, id DESC)',
     'CREATE INDEX moderation_history ON moderation_logs(chat_id, created_at DESC, id DESC)',
     'CREATE INDEX mute_history ON mute_log(chat_id, created_at DESC, id DESC)',
+    _KNOWN_USERS_TABLE,
+    _KNOWN_USERS_INDEX,
 )
 
 
@@ -77,6 +83,13 @@ class Database:
                 conn.execute('BEGIN IMMEDIATE')
                 version = conn.execute('PRAGMA user_version').fetchone()[0]
                 app = conn.execute('PRAGMA application_id').fetchone()[0]
+                if app == _APPLICATION_ID and version == 1:
+                    # v1 → v2: кэш участников для поиска по @username внутри группы.
+                    conn.execute(_KNOWN_USERS_TABLE)
+                    conn.execute(_KNOWN_USERS_INDEX)
+                    conn.execute(f'PRAGMA user_version = {_SCHEMA_VERSION}')
+                    version = _SCHEMA_VERSION
+                    logger.info('База данных обновлена до версии %s', _SCHEMA_VERSION)
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -203,6 +216,33 @@ class Database:
 
     async def get_blacklist(self, chat_id: int) -> list:
         return self._query(chat_id, 'SELECT * FROM blacklist WHERE chat_id = ? ORDER BY user_id').fetchall()
+
+    # ========================================================
+    # KNOWN USERS — кэш участников для поиска по @username в этом чате
+    # ========================================================
+
+    async def remember_user(self, user_id: int, username: Optional[str], chat_id: int):
+        """Запомнить актуальный username участника, виденного в группе."""
+        if not username:
+            return
+        self._query(chat_id, '''INSERT INTO known_users (chat_id, user_id, username, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET
+            username = excluded.username, updated_at = excluded.updated_at''',
+            user_id, username.lstrip('@'), _now())
+
+    async def find_user_by_username(self, chat_id: int, username: str) -> Optional[int]:
+        """Найти ID по @username среди знакомых чату людей и администраторов."""
+        name = username.lstrip('@').strip()
+        if not name:
+            return None
+        row = self._query(chat_id, '''SELECT user_id FROM known_users
+            WHERE chat_id = ? AND username = ? COLLATE NOCASE
+            ORDER BY updated_at DESC LIMIT 1''', name).fetchone()
+        if row:
+            return row['user_id']
+        row = self._query(chat_id, '''SELECT user_id FROM admins
+            WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1''', name).fetchone()
+        return row['user_id'] if row else None
 
     async def get_rules(self, chat_id: int) -> str:
         row = self._query(chat_id, 'SELECT text FROM rules WHERE chat_id = ?').fetchone()

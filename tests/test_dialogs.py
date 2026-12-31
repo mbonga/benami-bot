@@ -191,6 +191,31 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('стражи этой группы', text)
         self.assertEqual(await self.db.get_moderation_logs(A), [])
 
+    async def test_promote2_resolves_username_of_user_seen_in_group(self):
+        member = types.User(id=77777, first_name='Икс', username='Xo_ID', is_bot=False)
+        msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=member,
+                            text='Привет')
+        await self.feed(message=msg)
+        reply = await self.say('/promote2 @Xo_ID', A, OWNER)
+        self.assertIn('L2', reply)
+        self.assertEqual(await self.db.is_whitelisted(77777, A), 2)
+        self.assertIsNone(await self.db.is_whitelisted(77777, B))
+
+    async def test_promote2_explains_unknown_username(self):
+        reply = await self.say('/promote2 @NobodyHere', A, OWNER)
+        self.assertRegex(reply.lower(), 'не могу узнать|не нашёл')
+        self.assertEqual(await self.db.get_whitelist(A), [])
+
+    async def test_warn_resolves_username_of_user_seen_in_group(self):
+        member = types.User(id=77778, first_name='Игрек', username='Xo_ID2', is_bot=False)
+        msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=member,
+                            text='Привет')
+        await self.feed(message=msg)
+        reply = await self.say('/warn @Xo_ID2 повторная реклама', A, OWNER)
+        self.assertIn('повторная реклама', reply)
+        logs = await self.db.get_moderation_logs(A)
+        self.assertEqual(logs[0]['user_id'], 77778)
+
     async def test_automatic_moderation_is_isolated_between_chats(self):
         c, d = -1000000000333, -1000000000444
         self.config['chats'] = [c, d]

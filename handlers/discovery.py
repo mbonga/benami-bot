@@ -33,36 +33,42 @@ class ChatDiscoveryMiddleware(BaseMiddleware):
         chats = config.get('chats')
         if not isinstance(chats, list):
             chats = config['chats'] = []
-        if (not config.get('discover_chats') or chat is None
-                or chat.type not in GROUP_TYPES or chat.id in chats):
-            return await handler(event, data)
-
-        allowed = isinstance(event, ChatJoinRequest) or _anonymous_admin(event)
-        bot = data.get('bot')
         user = getattr(event, 'from_user', None)
-        if not allowed and bot is not None and user is not None and not user.is_bot:
-            try:
-                member = await bot.get_chat_member(chat.id, user.id)
-            except TelegramAPIError:
-                logger.warning('Не удалось проверить администратора новой группы %s', chat.id,
-                               exc_info=True)
-            else:
-                allowed = member.status in {'creator', 'administrator'}
-        if not allowed:
-            return await handler(event, data)
-
-        chats.append(chat.id)
-        try:
-            config_path = config.get('_config_path')
-            add_discovered_chat(chat.id, Path(config_path) if config_path else None)
-        except OSError:
-            logger.exception('Не удалось сохранить ID новой группы %s', chat.id)
-        logger.info('Группа %s (%s) добавлена в список управляемых', chat.id, chat.title)
+        bot = data.get('bot')
         db = data.get('db')
-        if bot is not None and db is not None:
+        known_group = chat is not None and chat.type in GROUP_TYPES
+
+        if known_group and config.get('discover_chats') and chat.id not in chats:
+            allowed = isinstance(event, ChatJoinRequest) or _anonymous_admin(event)
+            if not allowed and bot is not None and user is not None and not user.is_bot:
+                try:
+                    member = await bot.get_chat_member(chat.id, user.id)
+                except TelegramAPIError:
+                    logger.warning('Не удалось проверить администратора новой группы %s', chat.id,
+                                   exc_info=True)
+                else:
+                    allowed = member.status in {'creator', 'administrator'}
+            if allowed:
+                chats.append(chat.id)
+                try:
+                    config_path = config.get('_config_path')
+                    add_discovered_chat(chat.id, Path(config_path) if config_path else None)
+                except OSError:
+                    logger.exception('Не удалось сохранить ID новой группы %s', chat.id)
+                logger.info('Группа %s (%s) добавлена в список управляемых', chat.id, chat.title)
+                if bot is not None and db is not None:
+                    try:
+                        await db.refresh_admins_from_chat(bot, chat.id)
+                    except Exception:
+                        logger.warning('Не удалось сразу обновить админов группы %s', chat.id,
+                                       exc_info=True)
+
+        # Запоминаем username участников, чтобы /promote2 @username мог найти их по ID.
+        if (known_group and chat.id in chats and db is not None
+                and user is not None and not user.is_bot and user.username):
             try:
-                await db.refresh_admins_from_chat(bot, chat.id)
+                await db.remember_user(user.id, user.username, chat.id)
             except Exception:
-                logger.warning('Не удалось сразу обновить админов группы %s', chat.id,
+                logger.warning('Не удалось запомнить участника %s в чате %s', user.id, chat.id,
                                exc_info=True)
         return await handler(event, data)

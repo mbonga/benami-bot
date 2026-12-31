@@ -74,8 +74,8 @@ class _Target:
         return f"@{self.username}" if self.username else f"ID {self.id}"
 
 
-async def _target(message: types.Message, command: CommandObject, *, blacklist=False):
-    """Не используем getChat(@name): он ищет публичные чаты, а не людей."""
+async def _target(message: types.Message, command: CommandObject, db, *, blacklist=False):
+    """Цель: автор сообщения-ответа, числовой ID или известный чату @username."""
     words = (command.args or "").split()
     usage = f"/{command.command} ID" + (" [режим] [причина]" if blacklist else "")
     if message.reply_to_message:
@@ -86,10 +86,22 @@ async def _target(message: types.Message, command: CommandObject, *, blacklist=F
         user = _Target(replied.from_user.id, replied.from_user.username, replied.from_user.is_bot)
     else:
         value = words.pop(0) if words else ""
-        if not (value.isascii() and value.isdecimal() and len(value) <= 16 and 0 < int(value) < 2**52):
-            await _say(message, f"Ответь командой на сообщение участника или напиши {usage}. По одному @имени я не могу надёжно узнать человека.")
+        if value.startswith('@') and len(value) > 1:
+            found_id = await db.find_user_by_username(message.chat.id, value)
+            if found_id is None:
+                await _say(
+                    message,
+                    f"Не могу узнать {value} по одному @имени: Telegram не ищет людей по нику, "
+                    f"а в этой группе я его ещё не видел. Ответь на его сообщение командой "
+                    f"/{command.command} или укажи числовой ID: {usage}."
+                )
+                return None
+            user = _Target(found_id, value.lstrip('@'))
+        elif value.isascii() and value.isdecimal() and len(value) <= 16 and 0 < int(value) < 2**52:
+            user = _Target(int(value))
+        else:
+            await _say(message, f"Ответь командой на сообщение участника, укажи числовой ID или @имя того, кого я уже видел в группе. Например: {usage}.")
             return None
-        user = _Target(int(value))
     if words and not blacklist:
         await _say(message, f"В ответе на сообщение достаточно /{command.command}. Без ответа напиши {usage}.")
         return None
@@ -108,7 +120,7 @@ async def cmd_refresh(message: types.Message, bot: Bot, db, config):
 async def cmd_blacklist(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config):
         return
-    parsed = await _target(message, command, blacklist=True)
+    parsed = await _target(message, command, db, blacklist=True)
     if not parsed:
         return
     user, words = parsed
@@ -159,7 +171,7 @@ async def cmd_blacklist(message: types.Message, command: CommandObject, bot: Bot
 async def cmd_remove_blacklist(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config):
         return
-    parsed = await _target(message, command)
+    parsed = await _target(message, command, db)
     if parsed:
         user, _ = parsed
         await db.remove_from_blacklist(user.id, chat_id=message.chat.id)
@@ -194,7 +206,7 @@ async def cmd_whitelist_list(message: types.Message, bot: Bot, db, config):
 async def cmd_promote2(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config, owner=True):
         return
-    parsed = await _target(message, command)
+    parsed = await _target(message, command, db)
     if parsed:
         user, _ = parsed
         chat_id = message.chat.id
@@ -207,7 +219,7 @@ async def cmd_promote2(message: types.Message, command: CommandObject, bot: Bot,
 async def cmd_remove_promote2(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config, owner=True):
         return
-    parsed = await _target(message, command)
+    parsed = await _target(message, command, db)
     if parsed:
         user, _ = parsed
         chat_id = message.chat.id
@@ -270,7 +282,7 @@ HELP_TEXT = (
     "/mute ID [срок] [причина] — ограничить переписку. Например, 15m, 1h или 1d; без срока — бессрочно.\n"
     "/kick ID [причина] — удалить без постоянной блокировки\n"
     "/ban ID [причина] — заблокировать\n"
-    "В ответе на сообщение участника не указывай ID.\n\n"
+    "В ответе на сообщение участника не указывай ID. Можно указать @имя того, кого я уже видел в этой группе (или администратора).\n\n"
     "/rules — прочесть правила группы\n"
     "/logs [all|join|moderation|mute] [1–50] — открыть журнал (до 50 записей на раздел)\n"
     "/help — получить эту памятку в личку\n\n"
