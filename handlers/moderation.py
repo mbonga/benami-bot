@@ -14,6 +14,7 @@ from aiogram.filters import Command, CommandObject
 
 from .access import is_guard
 from .cleanup import delete_later
+from .ephemeral import send_ephemeral
 from .link_domains import clean_url, extract_urls, host_allowed, url_host
 from .reposts import repost_block_reason
 from .targets import resolve_username
@@ -348,8 +349,17 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
         logger.warning("Не удалось удалить сообщение %s в чате %s", message.message_id, message.chat.id, exc_info=True)
         return
     await _log(message, db, message.from_user, action, reason, automatic=True)
-    # answer() сохраняет тему форума, но не ссылается ответом на удалённое сообщение.
-    await message.answer(f"{_name(message.from_user)}, {notice}", parse_mode="HTML")
+    # Эфемерное уведомление видит только нарушитель и бот; тему форума сохраняем.
+    thread_id = message.message_thread_id if message.is_topic_message else None
+    try:
+        await send_ephemeral(
+            bot, message.chat.id, message.from_user.id,
+            f"{_name(message.from_user)}, {notice}",
+            parse_mode="HTML", message_thread_id=thread_id,
+        )
+    except TelegramAPIError:
+        logger.warning("Не удалось уведомить участника %s в чате %s",
+                       message.from_user.id, message.chat.id, exc_info=True)
 
 
 @router.message(F.chat.type.in_(GROUP_TYPES),

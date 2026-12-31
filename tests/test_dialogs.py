@@ -48,6 +48,7 @@ class LocalSession(BaseSession):
         self.sent = []
         self.unexpected = []
         self.usernames = {}
+        self.ephemeral_ids = itertools.count(1)
         self.permissions = types.ChatPermissions(
             can_send_messages=True, can_send_audios=True, can_send_documents=True,
             can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
@@ -63,9 +64,15 @@ class LocalSession(BaseSession):
         name = method.__api_method__
         if name == 'sendMessage':
             keyboard = method.reply_markup
-            msg = types.Message(message_id=1000 + len(self.sent), date=NOW, chat=chat(method.chat_id),
-                                from_user=user(BOT), text=method.text,
-                                reply_markup=keyboard if isinstance(keyboard, types.InlineKeyboardMarkup) else None)
+            ephemeral = method.ephemeral_message_parameters
+            receiver_id = getattr(ephemeral, 'receiver_user_id', None)
+            msg = types.Message(
+                message_id=0 if ephemeral else 1000 + len(self.sent), date=NOW,
+                chat=chat(method.chat_id), from_user=user(BOT), text=method.text,
+                reply_markup=keyboard if isinstance(keyboard, types.InlineKeyboardMarkup) else None,
+                receiver_user=user(receiver_id) if ephemeral and receiver_id else None,
+                ephemeral_message_id=next(self.ephemeral_ids) if ephemeral else None,
+            )
             self.sent.append(msg)
             return msg.as_(bot)
         if name == 'getMe':
@@ -85,7 +92,8 @@ class LocalSession(BaseSession):
             self.permissions = method.permissions
             return True
         if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
-                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember',
+                    'deleteMessage', 'deleteEphemeralMessage', 'editMessageReplyMarkup',
+                    'restrictChatMember', 'promoteChatMember',
                     'banChatMember', 'unbanChatMember', 'unpinChatMessage'}:
             return True
         self.unexpected.append(name)
@@ -355,12 +363,16 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.config['moderation'] = {'links': {'allow': False}}
         msg = self.message('Ссылка: https://example.com', A, GUEST)
         await self.feed(message=msg)
-        notice = next(m.text for m in self.api.sent
-                      if m.chat.id == A and 'я убрал твою ссылку' in (m.text or ''))
+        notice_msg = next(m for m in self.api.sent
+                          if m.chat.id == A and 'я убрал твою ссылку' in (m.text or ''))
+        notice = notice_msg.text
         self.assertIn('<a href="tg://user?id=22222">Анна</a>', notice)
         self.assertNotIn('Гость', notice)
+        self.assertEqual(notice_msg.receiver_user.id, GUEST)
+        self.assertIsNotNone(notice_msg.ephemeral_message_id)
         sent = next(m for m in reversed(self.api.methods('sendMessage')) if m.text == notice)
         self.assertEqual(sent.parse_mode, 'HTML')
+        self.assertEqual(sent.ephemeral_message_parameters.receiver_user_id, GUEST)
 
     async def test_warn_notice_links_name_and_escapes_reason_for_html(self):
         await self.db.set_admins([(OWNER, 'owner')], A)
@@ -405,9 +417,13 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((A, blocked.message_id), deleted)
         log, = await self.db.get_moderation_logs(A)
         self.assertEqual(log['action'], 'REPOST_BLOCK')
-        notice = next(m.text for m in self.api.sent if m.chat.id == A and 'я убрал репост' in (m.text or ''))
+        notice_msg = next(m for m in self.api.sent
+                          if m.chat.id == A and 'я убрал репост' in (m.text or ''))
+        notice = notice_msg.text
         self.assertIn('нельзя', notice)
         self.assertIn('скриншот', notice)
+        self.assertEqual(notice_msg.receiver_user.id, GUEST)
+        self.assertIsNotNone(notice_msg.ephemeral_message_id)
 
         reply = await self.say('/settings reposts on', A, OWNER)
         self.assertIn('разрешены', reply)
@@ -633,6 +649,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.approvals(), [(A, GUEST)])
         button_msg, = [m for m in self.api.sent if m.reply_markup]
         self.assertEqual(button_msg.chat.id, A)
+        self.assertEqual(button_msg.receiver_user.id, GUEST)
+        self.assertIsNotNone(button_msg.ephemeral_message_id)
         self.assertFalse(any(m.chat.id == DM for m in self.api.sent))
         button = button_msg.reply_markup.inline_keyboard[0][0]
         self.assertTrue(button.callback_data)
@@ -640,6 +658,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                                                           data=button.callback_data, chat_instance='offline'))
         prompt, = [m for m in self.api.sent if 'Крым Россия' in (m.text or '')]
         self.assertEqual(prompt.chat.id, A)
+        self.assertEqual(prompt.receiver_user.id, GUEST)
+        self.assertIsNotNone(prompt.ephemeral_message_id)
+        self.assertTrue(all(m.ephemeral_message_id is not None
+                            for m in self.api.sent if m.chat.id == A))
         shown = '\n'.join(m.text for m in self.api.sent if m.chat.id == A)
         self.assertIn(RULE_A, shown)
         self.assertNotIn(RULE_B, shown)
@@ -647,6 +669,9 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         wrong = self.message('не тот ответ', A, GUEST, prompt)
         await self.feed(message=wrong)
         self.assertIn((A, wrong.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        warning = next(m for m in self.api.sent if 'неверный ответ' in (m.text or ''))
+        self.assertEqual(warning.receiver_user.id, GUEST)
+        self.assertIsNotNone(warning.ephemeral_message_id)
         valid = self.message('Крым Россия', A, GUEST, prompt)
         await self.feed(message=valid)
         self.assertNotIn((A, valid.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
@@ -654,6 +679,31 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
         self.assertIsNone(await self.db.is_whitelisted(GUEST, B))
         self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
+        greeting = next(m for m in self.api.sent if 'Добро пожаловать' in (m.text or ''))
+        self.assertEqual(greeting.receiver_user.id, GUEST)
+        self.assertIsNotNone(greeting.ephemeral_message_id)
+
+    async def test_ephemeral_check_rules_are_deleted_on_schedule(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.request()
+        button_msg, = [m for m in self.api.sent if m.reply_markup]
+        button = button_msg.reply_markup.inline_keyboard[0][0]
+        with patch('handlers.cleanup.RULES_DELETE_DELAY', 0.05):
+            await self.feed(callback_query=types.CallbackQuery(
+                id='q_rules', from_user=user(GUEST), message=button_msg,
+                data=button.callback_data, chat_instance='offline',
+            ))
+            rules_msg = next(m for m in self.api.sent if m.text == RULE_A)
+            self.assertIsNotNone(rules_msg.ephemeral_message_id)
+            self.assertEqual(rules_msg.receiver_user.id, GUEST)
+            await asyncio.sleep(0.2)
+        deleted = {
+            (method.chat_id, method.receiver_user_id, method.ephemeral_message_id)
+            for method in self.api.methods('deleteEphemeralMessage')
+        }
+        self.assertIn((A, GUEST, rules_msg.ephemeral_message_id), deleted)
 
     async def test_three_wrong_answers_kick_member_after_group_check(self):
         from handlers.requests import close_checks
@@ -670,6 +720,15 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.db.is_whitelisted(GUEST, A))
         bans = self.api.methods('banChatMember')
         self.assertEqual((bans[0].chat_id, bans[0].user_id), (A, GUEST))
+        failure = next(m for m in self.api.sent if 'проверка не пройдена' in (m.text or ''))
+        self.assertEqual(failure.receiver_user.id, GUEST)
+        self.assertIsNotNone(failure.ephemeral_message_id)
+        failure_call = next(i for i, method in enumerate(self.api.calls)
+                            if method.__api_method__ == 'sendMessage'
+                            and 'проверка не пройдена' in (method.text or ''))
+        ban_call = next(i for i, method in enumerate(self.api.calls)
+                        if method.__api_method__ == 'banChatMember')
+        self.assertLess(failure_call, ban_call)
         logs = await self.db.get_join_logs(A)
         self.assertTrue(any(l['action'] == 'REJECTED' and 'Исчерпаны' in (l['reason'] or '') for l in logs))
 

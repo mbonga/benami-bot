@@ -14,7 +14,8 @@ from aiogram import Bot, F, Router, types
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Filter
 
-from .cleanup import delete_later
+from .cleanup import delete_ephemeral_later, delete_later
+from .ephemeral import send_ephemeral
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -28,6 +29,30 @@ CLOSED = "Эта проверка уже закрыта."
 GROUP_TYPES = {"group", "supergroup"}
 
 
+@dataclass(frozen=True)
+class _MsgRef:
+    chat_id: int
+    message_id: int = 0
+    ephemeral_message_id: int | None = None
+    receiver_user_id: int | None = None
+
+    @classmethod
+    def from_message(cls, message, receiver_user_id: int | None = None):
+        receiver = getattr(message, "receiver_user", None)
+        return cls(
+            chat_id=message.chat.id,
+            message_id=getattr(message, "message_id", 0) or 0,
+            ephemeral_message_id=getattr(message, "ephemeral_message_id", None),
+            receiver_user_id=receiver.id if receiver is not None else receiver_user_id,
+        )
+
+    @property
+    def key(self):
+        if self.ephemeral_message_id is not None:
+            return self.chat_id, "e", self.ephemeral_message_id
+        return self.chat_id, "m", self.message_id
+
+
 @dataclass(eq=False)
 class Check:
     chat_id: int
@@ -35,9 +60,8 @@ class Check:
     title: str
     phase: str = "button"
     attempts: int = 0
-    button_id: int | None = None
-    prompt_id: int | None = None
-    messages: list[int] = field(default_factory=list)
+    button: _MsgRef | None = None
+    messages: list[_MsgRef] = field(default_factory=list)
     deadline: float = 0
     task: asyncio.Task | None = None
 
@@ -124,7 +148,7 @@ async def _greet(check: Check, bot: Bot, *, guard: bool = False, telegram_admin:
         text += " Ты в страже этого чата. Мои команды для стражи — /help."
     else:
         text += " Я Бен-Ами. Проходи, здесь тебе рады."
-    await bot.send_message(check.chat_id, text, parse_mode="HTML")
+    await send_ephemeral(bot, check.chat_id, check.user.id, text, parse_mode="HTML")
 
 
 async def _grant_l2_admin(check: Check, bot: Bot, db, user: types.User) -> bool:
@@ -150,20 +174,48 @@ async def _remove_message(bot: Bot, chat_id: int, message_id: int) -> bool:
         return False
 
 
+async def _remove_ref(bot: Bot, ref: _MsgRef) -> bool:
+    try:
+        if ref.ephemeral_message_id is not None:
+            if ref.receiver_user_id is None:
+                logger.warning("Не знаю получателя эфемерного сообщения проверки chat=%s message=%s",
+                               ref.chat_id, ref.ephemeral_message_id)
+                return False
+            await bot.delete_ephemeral_message(
+                chat_id=ref.chat_id, receiver_user_id=ref.receiver_user_id,
+                ephemeral_message_id=ref.ephemeral_message_id,
+            )
+        else:
+            await bot.delete_message(chat_id=ref.chat_id, message_id=ref.message_id)
+        return True
+    except Exception:
+        logger.warning("Не смог удалить сообщение проверки chat=%s message=%s",
+                       ref.chat_id,
+                       ref.ephemeral_message_id if ref.ephemeral_message_id is not None else ref.message_id,
+                       exc_info=True)
+        return False
+
+
 async def _discard(check: Check, bot: Bot):
     """Под замком заявки. Правильный ответ никогда не входит в messages."""
     if active_checks.get(check.key) is check:
         del active_checks[check.key]
     if check.task and check.task is not asyncio.current_task():
         check.task.cancel()
-    for message_id in list(check.messages):
-        await _remove_message(bot, check.chat_id, message_id)
+    for ref in list(check.messages):
+        await _remove_ref(bot, ref)
     check.messages.clear()
 
 
 async def _fail_check(check: Check, bot: Bot, db, reason: str):
     """Провал проверки уже принятого в группу пользователя: выдворить и записать в журнал."""
+    notice = f"{_mention(check.user)}, проверка не пройдена: {escape(reason)}. Доступ в чат закрыт."
     try:
+        try:
+            # Сообщаем до удаления: эфемерное сообщение адресуется участнику чата.
+            await send_ephemeral(bot, check.chat_id, check.user.id, notice, parse_mode="HTML")
+        except Exception:
+            logger.info("Не удалось сообщить о провале проверки %s", check.user.id, exc_info=True)
         try:
             await bot.ban_chat_member(check.chat_id, check.user.id)
             await bot.unban_chat_member(check.chat_id, check.user.id, only_if_banned=True)
@@ -171,14 +223,6 @@ async def _fail_check(check: Check, bot: Bot, db, reason: str):
             logger.warning("Не удалось удалить %s после провала проверки", check.user.id, exc_info=True)
         await db.reset_attempts(check.user.id, chat_id=check.chat_id)
         await db.log_join(check.user.id, check.user.username, "REJECTED", reason, bot.id, chat_id=check.chat_id)
-        try:
-            await bot.send_message(
-                check.chat_id,
-                f"{_mention(check.user)}, проверка не пройдена: {escape(reason)}. Доступ в чат закрыт.",
-                parse_mode="HTML",
-            )
-        except TelegramAPIError:
-            logger.info("Не удалось сообщить о провале проверки %s", check.user.id)
     finally:
         await _discard(check, bot)
 
@@ -250,8 +294,8 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
             types.InlineKeyboardButton(text="Открыть правила", callback_data=f"{BUTTON}{chat_id}")
         ]])
         try:
-            msg = await bot.send_message(
-                chat_id,
+            msg = await send_ephemeral(
+                bot, chat_id, user.id,
                 f"{_mention(user)}, я принял тебя в «{escape(check.title)}». Я Бен-Ами, начальник стражи. "
                 f"Нажми кнопку ниже, чтобы прочитать правила и пройти проверку.",
                 parse_mode="HTML", reply_markup=keyboard,
@@ -261,8 +305,8 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
                            chat_id, user.id, exc_info=True)
             await _fail_check(check, bot, db, "Не смог запустить проверку в чате")
             return
-        check.button_id = msg.message_id
-        check.messages.append(msg.message_id)
+        check.button = _MsgRef.from_message(msg, receiver_user_id=user.id)
+        check.messages.append(check.button)
         active_checks[check.key] = check
         _arm_timer(check, bot, db)
 
@@ -281,7 +325,8 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
         if not check or not origin or origin.chat.id != check.chat_id:
             await callback.answer("Эта кнопка не для тебя или проверка уже закрыта.", show_alert=True)
             return
-        if origin.message_id != check.button_id:
+        origin_ref = _MsgRef.from_message(origin, receiver_user_id=check.user.id)
+        if check.button is None or origin_ref.key != check.button.key:
             await callback.answer(CLOSED, show_alert=True)
             return
         if asyncio.get_running_loop().time() >= check.deadline:
@@ -291,38 +336,53 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
                 await _expire(check, bot, db)
             return
         if check.phase != "button":
-            await callback.answer("Правила уже отправлены. Ответь на сообщение с вопросом.", show_alert=True)
+            await callback.answer("Правила уже отправлены. Напиши контрольную фразу обычным сообщением.", show_alert=True)
             return
         await callback.answer()
         rules = await db.get_rules(check.chat_id)
         mention = _mention(check.user)
+        thread_id = origin.message_thread_id if getattr(origin, "is_topic_message", False) else None
         try:
-            # Правила в группе: каждое сообщение удаляется через 5 минут.
+            # Правила видны только проверяемому; каждое сообщение удаляется через 5 минут.
             for start in range(0, len(rules), 2000):
-                chunk = await bot.send_message(check.chat_id, rules[start:start + 2000], parse_mode=None)
-                delete_later(bot, check.chat_id, chunk.message_id)
+                chunk = await send_ephemeral(
+                    bot, check.chat_id, check.user.id, rules[start:start + 2000],
+                    parse_mode=None, message_thread_id=thread_id,
+                )
+                if chunk.ephemeral_message_id is not None:
+                    delete_ephemeral_later(bot, check.chat_id, check.user.id,
+                                           chunk.ephemeral_message_id)
+                else:
+                    delete_later(bot, check.chat_id, chunk.message_id)
             question = (
                 f"{mention}, прочти правила выше. Чтобы пройти проверку, напиши в этот чат фразу: "
                 f"{CORRECT_ANSWER}\nБез кавычек. У тебя {CHECK_TIMEOUT_MINUTES} минут и {MAX_ATTEMPTS} попытки. "
-                "Можно написать обычным сообщением или ответом на это."
+                "Напиши её обычным сообщением."
             )
-            prompt = await bot.send_message(check.chat_id, question, parse_mode="HTML")
+            prompt = await send_ephemeral(
+                bot, check.chat_id, check.user.id, question,
+                parse_mode="HTML", message_thread_id=thread_id,
+            )
         except TelegramAPIError:
             logger.warning("Не смог отправить правила в чат: %s", key, exc_info=True)
             await _fail_check(check, bot, db, "Не смог отправить правила в чат")
             return
-        check.messages.append(prompt.message_id)
-        check.prompt_id = prompt.message_id
+        check.messages.append(_MsgRef.from_message(prompt, receiver_user_id=check.user.id))
         check.phase = "answer"
         _arm_timer(check, bot, db)
-        if await _remove_message(bot, check.chat_id, check.button_id):
-            if check.button_id in check.messages:
-                check.messages.remove(check.button_id)
+        if check.button is not None:
+            button = check.button
+            if await _remove_ref(bot, button):
+                check.messages = [ref for ref in check.messages if ref.key != button.key]
+                check.button = None
 
 
 async def _warn(check: Check, bot: Bot, text: str):
     try:
-        await bot.send_message(check.chat_id, f"{_mention(check.user)}, {text}", parse_mode="HTML")
+        await send_ephemeral(
+            bot, check.chat_id, check.user.id,
+            f"{_mention(check.user)}, {text}", parse_mode="HTML",
+        )
     except TelegramAPIError:
         logger.info("Не удалось предупредить %s", check.user.id)
 
