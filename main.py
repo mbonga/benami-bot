@@ -38,8 +38,10 @@ async def main():
     if not bot_token:
         raise SystemExit('Укажи TG_BENAMI_TOKEN или bot_token в настройках')
     chats = config.get('chats')
-    if not isinstance(chats, list) or not chats or any(type(c) is not int or c >= 0 for c in chats):
+    if not isinstance(chats, list) or any(type(c) is not int or c >= 0 for c in chats):
         raise ValueError('В chats нужен список числовых ID групп Telegram (отрицательные числа)')
+    if not chats and not config.get('discover_chats'):
+        raise ValueError('Список chats пуст: укажи ID групп или включи discover_chats: true')
 
     # Без глобальной разметки: имена гостей, причины и правила — обычный текст.
     async with Bot(token=bot_token) as bot:

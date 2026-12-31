@@ -8,9 +8,11 @@
 # Database (optional path; defaults to ./bot.db)
 # database_uri: "sqlite:///bot.db"
 
-# Chats that the bot manages (list of chat_id integers)
-chats:
-  - -100XXXXXXXXXX    # chat_id 1 (replace with actual)
+# Chats that the bot manages (list of chat_id integers). May be empty with discover_chats.
+chats: []
+
+# Automatically remember a group on the first message from its administrator or on a join request
+discover_chats: true
 
 # CAS Blacklist — внешний чёрный список
 # Если enabled: false — проверка CAS пропускается

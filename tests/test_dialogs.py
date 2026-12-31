@@ -1,6 +1,7 @@
 """Offline dialog tests: real aiogram updates, real SQLite, no Telegram credentials."""
 
 import itertools
+import json
 import tempfile
 import time
 import unittest
@@ -239,6 +240,37 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.approvals(), [(A, GUEST)])
         self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
         self.assertFalse(any(m.reply_markup for m in self.api.sent))
+
+    async def test_first_admin_message_registers_group(self):
+        self.config.update(chats=[], discover_chats=True)
+        c = -1000000000777
+        self.api.staff[(c, OWNER)] = types.ChatMemberOwner(user=user(OWNER), is_anonymous=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.config['_config_path'] = str(Path(tmp) / 'config.yaml')
+            reply = await self.say('/start', c, OWNER)
+            self.assertIn(c, self.config['chats'])
+            stored = json.loads((Path(tmp) / 'discovered_chats.json').read_text(encoding='utf-8'))
+            self.assertEqual(stored, [c])
+        self.assertIn('дозоре', reply)
+
+    async def test_member_message_does_not_register_group(self):
+        self.config.update(chats=[], discover_chats=True)
+        c = -1000000000888
+        reply = await self.say('/start', c, GUEST)
+        self.assertNotIn(c, self.config['chats'])
+        self.assertEqual(reply, '')
+
+    async def test_join_request_registers_new_group(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        self.config.update(chats=[], discover_chats=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.config['_config_path'] = str(Path(tmp) / 'config.yaml')
+            await self.request()
+            self.assertIn(A, self.config['chats'])
+            self.assertTrue(any(m.reply_markup for m in self.api.sent))
+            stored = json.loads((Path(tmp) / 'discovered_chats.json').read_text(encoding='utf-8'))
+            self.assertEqual(stored, [A])
 
     async def test_two_phase_join_uses_dm_for_check_and_group_for_approval(self):
         from handlers.requests import close_checks
