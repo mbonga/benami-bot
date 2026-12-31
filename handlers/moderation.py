@@ -12,7 +12,6 @@ from aiogram.filters import Command, CommandObject
 router = Router()
 logger = logging.getLogger(__name__)
 
-
 # Хранилище для отслеживания частоты сообщений (в памяти)
 message_counts: dict[int, list[datetime]] = {}
 
@@ -77,7 +76,7 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bo
         return await message.answer(f"⛔ Не удалось найти пользователя: {e}")
 
     # Баним пользователя (chat_restrict до muted_until)
-    muted_until = datetime.utcnow() + duration
+    muted_until = datetime.now(timezone.utc) + duration
     try:
         await bot.restrict_chat_member(
             message.chat.id,
@@ -165,19 +164,10 @@ async def cmd_ban(message: types.Message, command: CommandObject, bot: types.Bot
 
 
 @router.message(Command("rules"))
-async def cmd_rules(message: types.Message):
+async def cmd_rules(message: types.Message, db):
     """Показать правила дворца"""
-    rules = (
-        "📜 Правила дворца:\n\n"
-        "1. Уважайте друг друга\n"
-        "2. Без спама и рекламы\n"
-        "3. Без неприемлемого контента\n"
-        "4. Без ссылок (если не разрешено)\n"
-        "5. Без флуда и частых сообщений\n"
-        "6. Выполняйте команды администраторов\n\n"
-        "Нарушение правил ведёт к предупреждению, муту или бану."
-    )
-    await message.answer(rules)
+    rules = await db.get_rules()
+    await message.answer(rules, parse_mode="HTML")
 
 
 @router.message(F.text)
@@ -205,13 +195,22 @@ async def message_moderation(message: types.Message, bot: types.Bot, db, config)
             await _handle_links(message, bot, db, links_config)
             return
 
-    # Проверка матов
+    # Проверка матов (по regex pattern из config)
     profanity_config = config.get('moderation', {}).get('profanity', {})
     if profanity_config.get('enabled'):
-        words = profanity_config.get('words', [])
-        if words and any(word.lower() in text.lower() for word in words):
-            await _handle_profanity(message, bot, db, profanity_config)
-            return
+        pattern = profanity_config.get('pattern')
+        if pattern:
+            try:
+                if re.search(pattern, text, re.IGNORECASE):
+                    await _handle_profanity(message, bot, db, profanity_config)
+                    return
+            except re.error as e:
+                logger.error("Неверный regex pattern для профанити: %s", e)
+        else:
+            words = profanity_config.get('words', [])
+            if words and any(word.lower() in text.lower() for word in words):
+                await _handle_profanity(message, bot, db, profanity_config)
+                return
 
     # Проверка частоты сообщений
     freq_config = config.get('moderation', {}).get('frequency', {})
@@ -222,7 +221,7 @@ async def message_moderation(message: types.Message, bot: types.Bot, db, config)
 
 async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: types.Message, bot: types.Bot) -> bool:
     """Проверка на спам (частые сообщения)."""
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     if user_id not in message_counts:
         message_counts[user_id] = []
 
@@ -240,7 +239,7 @@ async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: typ
 
 async def _check_frequency(user_id: int, max_per_minute: int, db, message: types.Message, bot: types.Bot):
     """Проверка частоты сообщений."""
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     if user_id not in message_counts:
         message_counts[user_id] = []
 

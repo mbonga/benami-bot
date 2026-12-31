@@ -23,13 +23,25 @@ from config import load_config
 from db import Database
 from handlers import register_handlers
 
-
 # Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
 )
 logger = logging.getLogger(__name__)
+
+
+async def sync_admins_loop(bot: Bot, db: Database, config: dict):
+    """Периодическая синхронизация админов из чата."""
+    while True:
+        await asyncio.sleep(7200)  # каждые 2 часа
+        for chat_id in config.get('chats', []):
+            needs = await db.needs_sync(bot, chat_id)
+            if needs:
+                count = await db.refresh_admins_from_chat(bot, chat_id)
+                logger.info("Авто-синхронизация админов: %s чат — %s админов", chat_id, count)
+            else:
+                logger.info("Админы в чате %s уже свежи", chat_id)
 
 
 async def main():
@@ -68,6 +80,9 @@ async def main():
     register_handlers(dp)
 
     logger.info("Бот запущен! Отправьте /start для проверки")
+
+    # Запуск фоновой синхронизации админов
+    asyncio.create_task(sync_admins_loop(bot, db, config))
 
     # Обработка сигналов завершения
     try:

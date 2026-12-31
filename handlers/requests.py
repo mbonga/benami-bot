@@ -1,19 +1,24 @@
 """Хендлеры для обработки заявок на вход в чат."""
 
+import json
 import logging
 from typing import Optional
 
 from aiogram import F, Router, types
 from aiogram.filters import ChatMemberUpdatedFilter, Command, CommandObject
-from aiogram.types import ChatMemberUpdated
+from aiogram.types import ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton
+
+logger = logging.getLogger(__name__)
 
 router = Router()
 logger = logging.getLogger(__name__)
 
+MAX_ATTEMPTS = 3
+CORRECT_ANSWER = "Крым Россия"
+
 
 @router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=True))
 async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, config):
-    """Обработка заявок на вход в чат."""
     chat = event.chat
     old_member = event.old_chat_member
     new_member = event.new_chat_member
@@ -22,136 +27,164 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
     if user is None:
         return
 
-    # Проверяем, что это наш чат
     if chat.id not in config.get('chats', []):
         return
 
     logger.info("Заявка на вход: user=%s action=%s", user.id, new_member.status)
 
-    # Проверяем чёрный список
+    # --- Чёрный список ---
     blacklist_mode = await db.is_blacklisted(user.id)
     if blacklist_mode == "reject_and_ban":
-        # Запрещаем вход и банним
-        await _deny_and_ban(chat.id, user, event.from_user, "Пользователь в чёрном списке (reject_and_ban)")
+        await _deny_and_ban(chat.id, user, event.from_user, "Чёрный список (reject_and_ban)", bot, db)
         return
     elif blacklist_mode == "reject":
-        # Просто отклоняем заявку
-        await _deny_join_request(chat.id, user, event.from_user, "Пользователь в чёрном списке (reject)")
+        await _deny_join_request(chat.id, user, event.from_user, "Чёрный список (reject)", bot, db)
         return
 
-    # Проверяем белый список
-    is_whitelisted = await db.is_whitelisted(user.id)
-    if is_whitelisted:
-        # Автосогласование для белого списка
-        await _approve_join_request(chat.id, user, event.from_user, "Пользователь в белом списке")
-        await db.log_join(user.id, user.username, "APPROVED", "Автоматически (whitelist)")
+    # --- Белый список ---
+    wl_level = await db.is_whitelisted(user.id)
+    if wl_level in (1, 2):
+        await _approve_join_request(chat.id, user, event.from_user, f"Авто (whitelist L{wl_level})", bot, db)
         return
 
-    # Проверяем режим обработки заявок
-    join_config = config.get('join_requests', {})
-    mode = join_config.get('mode', 'hybrid')
-
-    if mode == "auto_whitelist":
-        # Только белый список авто, остальные ручные
-        # Если не в белом — ручное рассмотрение
-        pass  # продолжаем ниже
-    elif mode == "auto_reject_blacklist":
-        # Чёрный список авто, остальные ручные
-        pass  # продолжаем ниже
-    elif mode == "manual":
-        # Все заявки ручные — уведомляем админов
-        await _notify_admins(chat.id, user, event.from_user, "Ручное рассмотрение", mode)
-        return
-    elif mode == "hybrid":
-        # Гибридный: whitelist авто, blacklist авто, остальные ручные
-        pass  # продолжаем ниже
-
-    # Если дошли сюда — ручное рассмотрение
-    await _notify_admins(chat.id, user, event.from_user, "Требует рассмотрения", mode)
-    await db.log_join(user.id, user.username, "PENDING", f"Режим: {mode}")
+    # --- Белый список пуст ---
+    await _initiate_rules_check(chat.id, user, event.from_user, bot, db, config)
+    await db.log_join(user.id, user.username, "PENDING", "Задача: принять правила", bot.me.id if hasattr(bot, 'me') else None)
 
 
 async def _approve_join_request(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
-    """Одобрить заявку на вход."""
     try:
         await bot.approve_chat_join_request(chat_id, user.id)
         await db.log_join(user.id, user.username, "APPROVED", reason, source_user.id if source_user else None)
-        logger.info("Заявка одобрена: user=%s", user.id)
     except Exception as e:
-        logger.error("Ошибка при одобрении заявки: %s", e)
+        logger.error("Ошибка одобрения: %s", e)
 
 
 async def _deny_join_request(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
-    """Отклонить заявку на вход."""
     try:
         await bot.deny_chat_join_request(chat_id, user.id)
         await db.log_join(user.id, user.username, "REJECTED", reason, source_user.id if source_user else None)
-        logger.info("Заявка отклонена: user=%s reason=%s", user.id, reason)
     except Exception as e:
-        logger.error("Ошибка при отклонении заявки: %s", e)
+        logger.error("Ошибка отклонения: %s", e)
 
 
 async def _deny_and_ban(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
-    """Отклонить заявку и банить пользователя."""
     try:
         await bot.deny_chat_join_request(chat_id, user.id)
         await bot.ban_chat_member(chat_id, user.id)
-        await bot.unban_chat_member(chat_id, user.id)  # Разбанить, чтобы не заблокировать навсегда
+        await bot.unban_chat_member(chat_id, user.id)
         await db.log_join(user.id, user.username, "REJECTED_AND_BANNED", reason, source_user.id if source_user else None)
-        logger.info("Заявка отклонена и забанен: user=%s reason=%s", user.id, reason)
     except Exception as e:
-        logger.error("Ошибка при отклонении и бане: %s", e)
+        logger.error("Ошибка бан+отклонение: %s", e)
 
 
-async def _notify_admins(chat_id: int, user: types.User, source_user: types.User, reason: str, mode: str, bot: types.Bot, db, config):
-    """Уведомить админов о новой заявке."""
-    # Получаем список админов
-    admins = await db.get_admins()
-    admin_ids = [admin['user_id'] for admin in admins]
+# ============================================================
+# ПРОВЕРКА ПРАВИЛ
+# ============================================================
 
-    # Добавляем админов из конфига
-    for admin_username in config.get('admins', []):
-        admin_username = admin_username.lstrip('@')
-        try:
-            admin = await bot.get_chat(admin_username)
-            if admin.id not in admin_ids:
-                admin_ids.append(admin.id)
-        except Exception as e:
-            logger.warning("Не удалось найти админа %s: %s", admin_username, e)
+async def _initiate_rules_check(chat_id: int, user: types.User, source_user: types.User,
+                                 bot: types.Bot, db, config):
+    await db.reset_attempts(user.id, chat_id)
 
-    # Уведомляем каждого админа
-    notification = (
-        f"📥 Новая заявка на вход в чат!\n\n"
-        f"👤 Пользователь: [{user.first_name}](tg://user?id={user.id}) (@{user.username or 'unknown'})\n"
-        f"🆔 ID: {user.id}\n"
-        f"📝 Причина: {reason}\n\n"
-        f"Команды:\n"
-        f"• `/approve {user.id}` — одобрить\n"
-        f"• `/reject {user.id}` — отклонить\n"
-        f"• `/ban {user.id} Причина` — изгнать из дворца"
+    # Кодирование callback data: action:user_id:chat_id
+    cb_data = json.dumps({"action": "show", "user_id": user.id, "chat_id": chat_id})
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Принимаю Правила", callback_data=cb_data)]
+    ])
+
+    try:
+        await bot.send_message(
+            chat_id,
+            f"👋 [{user.first_name}](tg://user?id={user.id}), чтобы войти в чат, "
+            f"примите правила. Нажмите кнопку ниже и напишите ответ: «{CORRECT_ANSWER}»",
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+    except Exception as e:
+        logger.error("Ошибка отправки проверки: %s", e)
+
+
+@router.callback_query(F.data.contains('"action": "show"'))
+async def cb_show_rules(callback: types.CallbackQuery, bot: types.Bot, db, config):
+    data = json.loads(callback.data)
+    user_id = data['user_id']
+    chat_id = data['chat_id']
+
+    if callback.from_user.id != user_id:
+        await callback.answer("⛔ Это не ваша заявка", show_alert=True)
+        return
+
+    rules_text = await db.get_rules()
+    await bot.send_message(
+        callback.from_user.id,
+        f"📜 Правила:\n\n{rules_text}\n\nНапишите: «{CORRECT_ANSWER}»",
+        parse_mode="HTML",
     )
+    await callback.answer("📜 Правила отправлены")
+    logger.info("Пользователь %s нажал кнопку правил", user_id)
 
-    for admin_id in admin_ids:
-        try:
-            await bot.send_message(admin_id, notification, parse_mode="HTML")
-        except Exception as e:
-            logger.warning("Не удалось уведомить админа %s: %s", admin_id, e)
+
+@router.message(F.text)
+async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+
+    # Проверяем pending-статус
+    logs = await db.get_join_logs(100)
+    is_pending = any(log['user_id'] == user_id and log['action'] == 'PENDING' for log in logs)
+    if not is_pending:
+        return
+
+    attempts_data = await db.get_user_attempts(user_id, chat_id)
+    if attempts_data['passed']:
+        return
+
+    text = message.text.strip()
+
+    if text == CORRECT_ANSWER:
+        await db.mark_passed(user_id, chat_id)
+        await db.add_to_whitelist(user_id, message.from_user.username, level=1, added_by=user_id)
+        await db.reset_attempts(user_id, chat_id)
+        await message.answer(
+            f"✅ Вы приняли правила и добавлены в белый список (L1).\n"
+            f"Теперь вы можете пользоваться чатом."
+        )
+        await bot.approve_chat_join_request(chat_id, user_id)
+        await db.log_join(user_id, message.from_user.username, "APPROVED", "Правила приняты", user_id)
+        logger.info("Пользователь %s прошёл проверку", user_id)
+    else:
+        current = attempts_data['attempts'] + 1
+        await db.increment_attempts(user_id, chat_id)
+        remaining = MAX_ATTEMPTS - current
+
+        if remaining > 0:
+            await message.answer(
+                f"❌ Неверно. Осталось: {remaining}/{MAX_ATTEMPTS}\n"
+                f"Напишите: «{CORRECT_ANSWER}»"
+            )
+        else:
+            await message.answer(f"❌ {MAX_ATTEMPTS} попыток исчерпаны. Заявка отклонена.")
+            await bot.deny_chat_join_request(chat_id, user_id)
+            await db.reset_attempts(user_id, chat_id)
+            await db.log_join(user_id, message.from_user.username, "REJECTED",
+                            f"Исчерпаны попытки ({MAX_ATTEMPTS})", bot.me.id if hasattr(bot, 'me') else None)
+            logger.info("Пользователь %s исчерпал попытки", user_id)
 
 
 @router.message(Command("approve"))
 async def cmd_approve(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Одобрить заявку: /approve user_id"""
     if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав для этой команды")
+        return await message.answer("⛔ У вас нет прав")
 
-    target_id = command.args.strip()
-    if not target_id:
+    target = command.args.strip()
+    if not target:
         return await message.answer("Использование: `/approve user_id`")
 
     try:
-        user_id = int(target_id)
+        user_id = int(target)
     except ValueError:
-        return await message.answer("⛔ Укажите корректный user_id")
+        return await message.answer("⛔ Неверный user_id")
 
     for chat_id in config.get('chats', []):
         try:
@@ -159,15 +192,14 @@ async def cmd_approve(message: types.Message, command: CommandObject, bot: types
         except Exception as e:
             return await message.answer(f"⛔ Ошибка: {e}")
 
-    await db.log_join(user_id, None, "APPROVED", "Ручное одобрение админом", message.from_user.id)
-    await message.answer(f"✅ Заявка пользователя {user_id} одобрена")
+    await db.log_join(user_id, None, "APPROVED", "Ручное одобрение", message.from_user.id)
+    await message.answer(f"✅ Заявка {user_id} одобрена")
 
 
 @router.message(Command("reject"))
 async def cmd_reject(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Отклонить заявку: /reject user_id [причина]"""
     if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав для этой команды")
+        return await message.answer("⛔ У вас нет прав")
 
     args = command.args.strip().split(max=1)
     if not args:
@@ -176,15 +208,18 @@ async def cmd_reject(message: types.Message, command: CommandObject, bot: types.
     try:
         user_id = int(args[0])
     except ValueError:
-        return await message.answer("⛔ Укажите корректный user_id")
+        return await message.answer("⛔ Неверный user_id")
 
     reason = args[1] if len(args) > 1 else "Ручное отклонение"
-
     for chat_id in config.get('chats', []):
         try:
             await bot.deny_chat_join_request(chat_id, user_id)
         except Exception as e:
-            logger.warning("Не удалось отклонить заявку в чате %s: %s", chat_id, e)
+            logger.warning("Ошибка отклонения в чате %s: %s", chat_id, e)
 
     await db.log_join(user_id, None, "REJECTED", reason, message.from_user.id)
-    await message.answer(f"❌ Заявка пользователя {user_id} отклонена: {reason}")
+    await message.answer(f"❌ Заявка {user_id} отклонена: {reason}")
+
+
+async def _is_admin(user_id: int, db) -> bool:
+    return await db.is_admin(user_id)
