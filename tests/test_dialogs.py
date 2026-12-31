@@ -16,6 +16,7 @@ from aiogram.client.session.base import BaseSession
 from db import Database
 from handlers import register_handlers
 from handlers.cleanup import cancel_rule_cleanups
+from handlers.requests import _cas_verdict
 
 
 A, B = -1000000000111, -1000000000222
@@ -404,6 +405,35 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         declines = self.api.methods('declineChatJoinRequest')
         self.assertEqual((declines[0].chat_id, declines[0].user_id), (A, GUEST))
         self.assertFalse(any(m.chat.id == GUEST for m in self.api.sent))
+
+    def test_cas_verdict_parsing(self):
+        self.assertFalse(_cas_verdict({'ok': False, 'description': 'Record not found.'}))
+        self.assertTrue(_cas_verdict({'ok': True, 'result': {'offenses': 2}}))
+        self.assertFalse(_cas_verdict({'ok': True, 'result': {'offenses': 0}}))
+        self.assertIsNone(_cas_verdict({'ok': False, 'description': 'API key required'}))
+        self.assertIsNone(_cas_verdict('not a dict'))
+
+    async def test_cas_flagged_join_request_is_declined(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        async def flagged(*args, **kwargs):
+            return True
+        self.config['cas'] = {'enabled': True, 'api_key': 'test', 'url': 'https://api.cas.chat/check'}
+        with patch('handlers.requests._check_cas_blacklist', flagged):
+            await self.request()
+        self.assertEqual(self.approvals(), [])
+        self.assertTrue(self.api.methods('declineChatJoinRequest'))
+
+    async def test_cas_clean_join_is_accepted_and_checked_in_chat(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        async def clean(*args, **kwargs):
+            return False
+        self.config['cas'] = {'enabled': True, 'api_key': 'test', 'url': 'https://api.cas.chat/check'}
+        with patch('handlers.requests._check_cas_blacklist', clean):
+            await self.request()
+        self.assertEqual(self.approvals(), [(A, GUEST)])
+        self.assertTrue(any(m.reply_markup for m in self.api.sent))
 
 
 if __name__ == '__main__':

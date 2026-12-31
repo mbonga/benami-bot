@@ -14,12 +14,12 @@ chats: []
 # Automatically remember a group on the first message from its administrator or on a join request
 discover_chats: true
 
-# CAS Blacklist — внешний чёрный список
-# Если enabled: false — проверка CAS пропускается
+# CAS (Combot Anti-Spam) — внешний чёрный список
+# API-ключ тот же, что в Combot API (Authorization: Bearer)
 cas:
   enabled: false
   api_key: "your_cas_api_key"
-  url: "https://cas-api.example.com/check"
+  url: "https://api.cas.chat/check"
 
 # Moderation settings
 moderation:

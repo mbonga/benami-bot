@@ -60,6 +60,22 @@ def _mention(user: types.User) -> str:
     return f'<a href="tg://user?id={user.id}">{escape(user.first_name)}</a>'
 
 
+def _cas_verdict(data) -> bool | None:
+    """Разобрать ответ api.cas.chat: True — в CAS, False — чист, None — неизвестно."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("ok") is True:
+        result = data.get("result")
+        if isinstance(result, dict):
+            offenses = result.get("offenses")
+            if isinstance(offenses, int) and not isinstance(offenses, bool) and offenses <= 0:
+                return False
+        return True
+    if data.get("ok") is False and "record not found" in str(data.get("description", "")).lower():
+        return False
+    return None
+
+
 async def _check_cas_blacklist(user_id: int, api_key: str, url: str) -> bool | None:
     """Контракт настроенного CAS-адаптера. None — результат неизвестен."""
     if not (api_key and url):
@@ -77,9 +93,10 @@ async def _check_cas_blacklist(user_id: int, api_key: str, url: str) -> bool | N
             async with client.get(url, headers={"Authorization": f"Bearer {api_key}"},
                                   params={"user_id": user_id}, allow_redirects=False) as response:
                 if response.status == 200:
-                    data = await response.json()
-                    if isinstance(data, dict) and isinstance(data.get("blacklisted"), bool):
-                        return data["blacklisted"]
+                    data = await response.json(content_type=None)
+                    verdict = _cas_verdict(data)
+                    if verdict is not None:
+                        return verdict
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         pass
     logger.warning("CAS не дал однозначного ответа для user=%s", user_id)
