@@ -18,11 +18,14 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
 _KNOWN_USERS_INDEX = 'CREATE INDEX known_users_name ON known_users(chat_id, username COLLATE NOCASE)'
+_L2_ADMINS_TABLE = '''CREATE TABLE l2_admins (
+    chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, granted_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id))'''
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -58,6 +61,7 @@ _SCHEMA = (
     'CREATE INDEX mute_history ON mute_log(chat_id, created_at DESC, id DESC)',
     _KNOWN_USERS_TABLE,
     _KNOWN_USERS_INDEX,
+    _L2_ADMINS_TABLE,
 )
 
 
@@ -87,6 +91,12 @@ class Database:
                     # v1 → v2: кэш участников для поиска по @username внутри группы.
                     conn.execute(_KNOWN_USERS_TABLE)
                     conn.execute(_KNOWN_USERS_INDEX)
+                    conn.execute('PRAGMA user_version = 2')
+                    version = 2
+                    logger.info('База данных обновлена до версии 2')
+                if app == _APPLICATION_ID and version == 2:
+                    # v2 → v3: отметка, что права администратора Telegram выданы ботом через L2.
+                    conn.execute(_L2_ADMINS_TABLE)
                     conn.execute(f'PRAGMA user_version = {_SCHEMA_VERSION}')
                     version = _SCHEMA_VERSION
                     logger.info('База данных обновлена до версии %s', _SCHEMA_VERSION)
@@ -243,6 +253,24 @@ class Database:
         row = self._query(chat_id, '''SELECT user_id FROM admins
             WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1''', name).fetchone()
         return row['user_id'] if row else None
+
+    # ========================================================
+    # L2 ADMIN GRANTS — права администратора Telegram, выданные ботом
+    # ========================================================
+
+    async def record_l2_admin(self, user_id: int, chat_id: int):
+        """Запомнить, что бот выдал участнику права администратора через L2."""
+        self._query(chat_id, '''INSERT INTO l2_admins (chat_id, user_id, granted_at) VALUES (?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET granted_at = excluded.granted_at''',
+            user_id, _now())
+
+    async def has_l2_admin_grant(self, user_id: int, chat_id: int) -> bool:
+        row = self._query(chat_id, 'SELECT 1 FROM l2_admins WHERE chat_id = ? AND user_id = ?',
+                          user_id).fetchone()
+        return row is not None
+
+    async def clear_l2_admin_grant(self, user_id: int, chat_id: int):
+        self._query(chat_id, 'DELETE FROM l2_admins WHERE chat_id = ? AND user_id = ?', user_id)
 
     async def get_rules(self, chat_id: int) -> str:
         row = self._query(chat_id, 'SELECT text FROM rules WHERE chat_id = ?').fetchone()

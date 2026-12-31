@@ -212,5 +212,36 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await db.get_rules(A), 'старые правила')
                 await db.remember_user(USER, 'Xo_ID', A)
                 self.assertEqual(await db.find_user_by_username(A, '@xo_id'), USER)
+                await db.record_l2_admin(USER, A)
+                self.assertTrue(await db.has_l2_admin_grant(USER, A))
+                await db.clear_l2_admin_grant(USER, A)
+                self.assertFalse(await db.has_l2_admin_grant(USER, A))
+            finally:
+                await db.close()
+
+    async def test_v2_database_migrates_without_losing_whitelist(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v2.db'
+            conn = sqlite3.connect(path)
+            conn.execute('''CREATE TABLE whitelist (
+                chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
+                level INTEGER NOT NULL, added_by INTEGER, added_at TEXT NOT NULL,
+                local_guard INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id))''')
+            conn.execute('''CREATE TABLE known_users (
+                chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+                updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))''')
+            conn.execute('''INSERT INTO whitelist (chat_id, user_id, username, level, added_by, added_at, local_guard)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)''', (A, USER, 'Xo_ID', 2, 1, 'now', 1))
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 2')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                self.assertEqual(await db.is_whitelisted(USER, A), 2)
+                self.assertTrue(await db.is_local_guard(USER, A))
+                await db.record_l2_admin(USER, A)
+                self.assertTrue(await db.has_l2_admin_grant(USER, A))
             finally:
                 await db.close()

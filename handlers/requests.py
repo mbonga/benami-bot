@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 
 import aiohttp
 from aiogram import Bot, F, Router, types
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Filter
 
 logger = logging.getLogger(__name__)
@@ -90,14 +91,29 @@ async def _decline(check: Check, bot: Bot, db, reason: str, *, kick: bool = Fals
     await db.log_join(check.user.id, check.user.username, status, reason, bot.id, chat_id=check.chat_id)
 
 
-async def _greet(check: Check, bot: Bot, *, guard: bool = False):
+async def _greet(check: Check, bot: Bot, *, guard: bool = False, telegram_admin: bool = False):
     mention = f'<a href="tg://user?id={check.user.id}">{escape(check.user.first_name)}</a>'
     text = f"Добро пожаловать, {mention}!"
-    if guard:
-        text += " Ты в страже этого чата. Тебе доступны мои команды для стражи."
+    if guard and telegram_admin:
+        text += " Ты в страже этого чата и администратор группы: можешь удалять сообщения и ограничивать участников. Мои команды для стражи — /help."
+    elif guard:
+        text += " Ты в страже этого чата. Мои команды для стражи — /help."
     else:
         text += " Я Бен-Ами. Проходи, здесь тебе рады."
     await bot.send_message(check.chat_id, text, parse_mode="HTML")
+
+
+async def _grant_l2_admin(check: Check, bot: Bot, db, user: types.User) -> bool:
+    """Выдать L2 права администратора Telegram: удалять сообщения и ограничивать участников."""
+    try:
+        await bot.promote_chat_member(check.chat_id, user.id,
+                                      can_delete_messages=True, can_restrict_members=True)
+    except TelegramAPIError:
+        logger.warning("Не удалось выдать L2 права администратора %s в чате %s",
+                       user.id, check.chat_id, exc_info=True)
+        return False
+    await db.record_l2_admin(user.id, check.chat_id)
+    return True
 
 
 async def _remove_message(bot: Bot, dm_id: int, message_id: int) -> bool:
@@ -185,9 +201,9 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
             await bot.approve_chat_join_request(chat_id=check.chat_id, user_id=user.id)
             await db.log_join(user.id, user.username, "APPROVED", f"Авто (whitelist L{level})",
                               bot.id, chat_id=check.chat_id)
-            # L2 открывает команды бота в этом чате, а не права Telegram.
             guard = level == 2 and await db.add_to_admins(user.id, user.username, chat_id=check.chat_id)
-            await _greet(check, bot, guard=guard)
+            telegram_admin = guard and await _grant_l2_admin(check, bot, db, user)
+            await _greet(check, bot, guard=guard, telegram_admin=telegram_admin)
             return
 
         await db.reset_attempts(user.id, chat_id=check.chat_id)
@@ -312,16 +328,19 @@ async def handle_rules_text(message: types.Message, bot: Bot, db, check_key: tup
             await _reject_check(check, bot, db, f"Чёрный список ({mode})", kick=mode == "reject_and_ban")
             return
         await bot.approve_chat_join_request(chat_id=check.chat_id, user_id=user.id)
+        telegram_admin = False
         try:
             await db.mark_passed(user.id, chat_id=check.chat_id)
             # Вставка L1 в БД не понижает L2, выданный за время проверки.
             await db.add_to_whitelist(user.id, user.username, level=1, added_by=bot.id, chat_id=check.chat_id)
             guard = (await db.is_whitelisted(user.id, check.chat_id) == 2
                      and await db.add_to_admins(user.id, user.username, chat_id=check.chat_id))
+            if guard:
+                telegram_admin = await _grant_l2_admin(check, bot, db, user)
             await db.log_join(user.id, user.username, "APPROVED", "Правила приняты", bot.id, chat_id=check.chat_id)
         finally:
             await _discard(check, bot)
-        await _greet(check, bot, guard=guard)
+        await _greet(check, bot, guard=guard, telegram_admin=telegram_admin)
 
 
 async def close_checks(bot: Bot):

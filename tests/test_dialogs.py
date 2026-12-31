@@ -59,7 +59,7 @@ class LocalSession(BaseSession):
         if name == 'getChatMember':
             return self.staff.get((method.chat_id, method.user_id)) or types.ChatMemberMember(user=user(method.user_id))
         if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
-                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember'}:
+                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember'}:
             return True
         self.unexpected.append(name)
         raise AssertionError(f'Unexpected Telegram method: {name}')
@@ -200,6 +200,12 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('L2', reply)
         self.assertEqual(await self.db.is_whitelisted(77777, A), 2)
         self.assertIsNone(await self.db.is_whitelisted(77777, B))
+        self.assertTrue(await self.db.is_local_guard(77777, A))
+        self.assertTrue(await self.db.has_l2_admin_grant(77777, A))
+        promote, = self.api.methods('promoteChatMember')
+        self.assertEqual((promote.chat_id, promote.user_id), (A, 77777))
+        self.assertTrue(promote.can_delete_messages)
+        self.assertTrue(promote.can_restrict_members)
 
     async def test_promote2_explains_unknown_username(self):
         reply = await self.say('/promote2 @NobodyHere', A, OWNER)
@@ -215,6 +221,33 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('повторная реклама', reply)
         logs = await self.db.get_moderation_logs(A)
         self.assertEqual(logs[0]['user_id'], 77778)
+
+    async def test_removepromote2_revokes_admin_rights_granted_by_bot(self):
+        member = types.User(id=77779, first_name='Зед', username='L2_User', is_bot=False)
+        msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=member,
+                            text='Привет')
+        await self.feed(message=msg)
+        await self.say('/promote2 @L2_User', A, OWNER)
+        self.assertTrue(await self.db.has_l2_admin_grant(77779, A))
+        reply = await self.say('/removepromote2 @L2_User', A, OWNER)
+        promotes = self.api.methods('promoteChatMember')
+        self.assertEqual(len(promotes), 2)
+        demote = promotes[-1]
+        self.assertFalse(demote.can_delete_messages)
+        self.assertFalse(demote.can_restrict_members)
+        self.assertIsNone(await self.db.is_whitelisted(77779, A))
+        self.assertFalse(await self.db.has_l2_admin_grant(77779, A))
+        self.assertIn('Снял', reply)
+
+    async def test_l2_join_promotes_to_telegram_admin(self):
+        await self.db.add_to_whitelist(GUEST, level=2, chat_id=A)
+        await self.request()
+        promote, = self.api.methods('promoteChatMember')
+        self.assertEqual((promote.chat_id, promote.user_id), (A, GUEST))
+        self.assertTrue(promote.can_delete_messages)
+        self.assertTrue(promote.can_restrict_members)
+        self.assertTrue(await self.db.is_local_guard(GUEST, A))
+        self.assertTrue(await self.db.has_l2_admin_grant(GUEST, A))
 
     async def test_automatic_moderation_is_isolated_between_chats(self):
         c, d = -1000000000333, -1000000000444

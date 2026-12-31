@@ -19,6 +19,17 @@ CANCEL = "Отмена"
 MODES = {"reject", "reject_and_ban"}
 MAX_LOGS = 50
 
+L2_ADMIN_RIGHTS = {"can_delete_messages": True, "can_restrict_members": True}
+DEMOTE_RIGHTS = {
+    name: False for name in (
+        "is_anonymous", "can_manage_chat", "can_delete_messages", "can_manage_video_chats",
+        "can_restrict_members", "can_promote_members", "can_change_info", "can_invite_users",
+        "can_post_stories", "can_edit_stories", "can_delete_stories", "can_post_messages",
+        "can_edit_messages", "can_pin_messages", "can_manage_topics",
+        "can_manage_direct_messages", "can_manage_tags", "can_send_welcome_messages",
+    )
+}
+
 # Один владелец может одновременно редактировать правила двух разных групп.
 # None означает ожидание текста, строка — черновик, готовый к подтверждению.
 editing_users: dict[tuple[int, int], str | None] = {}
@@ -199,7 +210,7 @@ async def cmd_whitelist_list(message: types.Message, bot: Bot, db, config):
     if not users:
         return await _say(message, "В белом списке этой группы пока никого нет.")
     lines = (f"• {_Target(u['user_id'], u['username']).label} — L{u['level']}" for u in users)
-    await _send_lines(message, "Вот кого я пропускаю без проверки. L1 — свободный вход; L2 — ещё и команды стражи при входе.", lines)
+    await _send_lines(message, "Вот кого я пропускаю без проверки. L1 — свободный вход; L2 — администратор группы (удаляет сообщения и ограничивает участников) и команды стражи бота.", lines)
 
 
 @router.message(Command("promote2"))
@@ -207,12 +218,54 @@ async def cmd_promote2(message: types.Message, command: CommandObject, bot: Bot,
     if not await _allowed(message, bot, db, config, owner=True):
         return
     parsed = await _target(message, command, db)
-    if parsed:
-        user, _ = parsed
-        chat_id = message.chat.id
-        await db.add_to_whitelist(user.id, user.username, level=2, added_by=message.from_user.id, chat_id=chat_id)
-        await db.log_moderation(user.id, user.username, "WHITELIST_PROMOTE2", "Владелец назначил L2", message.from_user.id, chat_id=chat_id)
-        await _say(message, f"Записал {user.label} в L2 этой группы. При входе пропущу без проверки и открою команды стражи. Права Telegram не меняются.")
+    if not parsed:
+        return
+    user, _ = parsed
+    chat_id = message.chat.id
+    if message.chat.type != "supergroup":
+        return await _say(message, "Права администратора я выдаю только в супергруппе. Преобразуй группу в супергруппу и повтори команду.")
+    try:
+        member = await bot.get_chat_member(chat_id, user.id)
+    except TelegramAPIError:
+        logger.warning("Не удалось проверить %s перед L2 в чате %s", user.id, chat_id, exc_info=True)
+        return await _say(message, "Не смог проверить участника в Telegram. L2 не выдавал — попробуй позже.")
+    username = member.user.username or user.username
+    label = f"@{username}" if username else f"ID {user.id}"
+    if member.user.is_bot:
+        return await _say(message, "Ботам права администратора я не выдаю.")
+    if member.status == "creator":
+        return await _say(message, f"{label} — владелец группы, он и так выше стражи. Ничего не менял.")
+    granted = False
+    if member.status == "administrator":
+        if not (member.can_delete_messages and member.can_restrict_members):
+            return await _say(message, f"{label} уже администратор, но без обоих нужных прав: удалять сообщения и ограничивать участников. Включи их в настройках группы и повтори /promote2.")
+    elif member.status in {"left", "kicked"} or (member.status == "restricted" and not member.is_member):
+        await db.add_to_whitelist(user.id, username, level=2, added_by=message.from_user.id, chat_id=chat_id)
+        await db.add_to_admins(user.id, username, chat_id=chat_id)
+        await db.log_moderation(user.id, username, "WHITELIST_PROMOTE2",
+                                "Владелец назначил L2 (участника пока нет в группе)",
+                                message.from_user.id, chat_id=chat_id)
+        return await _say(message, f"{label} сейчас не в группе. Записал L2: при входе пропущу без проверки и выдам права администратора — удалять сообщения и ограничивать участников.")
+    else:
+        try:
+            await bot.promote_chat_member(chat_id, user.id, **L2_ADMIN_RIGHTS)
+        except TelegramAPIError:
+            logger.warning("Не удалось выдать L2 права администратора %s в чате %s", user.id, chat_id,
+                           exc_info=True)
+            return await _say(message, f"Не смог сделать {label} администратором. Проверь, что у меня в этой группе включено право «Назначать администраторов»; L2 пока не записывал.")
+        granted = True
+    await db.add_to_whitelist(user.id, username, level=2, added_by=message.from_user.id, chat_id=chat_id)
+    await db.add_to_admins(user.id, username, chat_id=chat_id)
+    if granted:
+        await db.record_l2_admin(user.id, chat_id=chat_id)
+    await db.log_moderation(user.id, username, "WHITELIST_PROMOTE2",
+                            "Владелец выдал права администратора через L2" if granted
+                            else "Владелец назначил L2 (уже администратор)",
+                            message.from_user.id, chat_id=chat_id)
+    if granted:
+        await _say(message, f"Готово: {label} теперь администратор этой группы. Может удалять сообщения и ограничивать участников (кик и бан). L2 записан, команды стражи бота открыты.")
+    else:
+        await _say(message, f"{label} уже администратор с нужными правами. Записал L2 и открыл команды стражи бота; права Telegram не менял.")
 
 
 @router.message(Command("removepromote2"))
@@ -220,14 +273,38 @@ async def cmd_remove_promote2(message: types.Message, command: CommandObject, bo
     if not await _allowed(message, bot, db, config, owner=True):
         return
     parsed = await _target(message, command, db)
-    if parsed:
-        user, _ = parsed
-        chat_id = message.chat.id
-        if await db.is_whitelisted(user.id, chat_id) != 2:
-            return await _say(message, f"У {user.label} нет L2 в этой группе. Ничего не менял.")
-        await db.remove_from_whitelist(user.id, chat_id=chat_id)
-        await db.log_moderation(user.id, user.username, "WHITELIST_REMOVE", "Владелец снял L2", message.from_user.id, chat_id=chat_id)
-        await _say(message, f"Снял L2 у {user.label} в этой группе. Администраторские права Telegram я не менял.")
+    if not parsed:
+        return
+    user, _ = parsed
+    chat_id = message.chat.id
+    if await db.is_whitelisted(user.id, chat_id) != 2:
+        return await _say(message, f"У {user.label} нет L2 в этой группе. Ничего не менял.")
+    had_grant = await db.has_l2_admin_grant(user.id, chat_id)
+    demoted = False
+    if had_grant:
+        try:
+            await bot.promote_chat_member(chat_id, user.id, **DEMOTE_RIGHTS)
+            demoted = True
+        except TelegramAPIError:
+            logger.warning("Не удалось снять права администратора у %s в чате %s", user.id, chat_id,
+                           exc_info=True)
+            try:
+                current = await bot.get_chat_member(chat_id, user.id)
+            except TelegramAPIError:
+                current = None
+            if current is not None and current.status == "administrator":
+                return await _say(message, f"Не смог снять права администратора у {user.label}. Проверь мои права в группе; L2 пока оставил.")
+    await db.remove_from_whitelist(user.id, chat_id=chat_id)
+    await db.clear_l2_admin_grant(user.id, chat_id=chat_id)
+    await db.log_moderation(user.id, user.username, "WHITELIST_REMOVE",
+                            "Владелец снял L2 и права администратора" if demoted
+                            else "Владелец снял L2", message.from_user.id, chat_id=chat_id)
+    if demoted:
+        await _say(message, f"Снял у {user.label} L2 и права администратора этой группы. Теперь он обычный участник.")
+    elif had_grant:
+        await _say(message, f"Снял L2 у {user.label}. Администратором Telegram он уже не был — права не менял.")
+    else:
+        await _say(message, f"Снял L2 у {user.label} в этой группе. Права администратора Telegram не менял — они выданы не мной.")
 
 
 LOG_SECTIONS = {"join": "Заявки", "moderation": "Решения стражи", "mute": "Ограничения переписки"}
@@ -287,8 +364,8 @@ HELP_TEXT = (
     "/logs [all|join|moderation|mute] [1–50] — открыть журнал (до 50 записей на раздел)\n"
     "/help — получить эту памятку в личку\n\n"
     "Если ты владелец группы:\n"
-    "/promote2 ID — дать свободный вход и команды стражи при входе\n"
-    "/removepromote2 ID — снять L2\n"
+    "/promote2 ID — сделать администратором группы (удалять сообщения и ограничивать участников) и открыть команды стражи\n"
+    "/removepromote2 ID — снять L2 и выданные ботом права администратора\n"
     "/editrules — изменить правила этой группы"
 )
 
