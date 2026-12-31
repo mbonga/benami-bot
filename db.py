@@ -2,13 +2,16 @@
 
 Таблицы:
 - admins: пользователи-админы из чата (synced_at для автообновления)
-- whitelist: доверенные пользователи (level 1 — авто, level 2 — ручной)
-- blacklist: заблокированные пользователи
-- join_logs: лог заявок на вход
-- moderation_logs: лог модерации
-- mute_log: история мутов
+- whitelist: доверенные пользователи (level 1 = авто, level 2 = ручной) с привязкой к чату
+- blacklist: заблокированные с привязкой к чату
+- join_logs: история заявок на вход с привязкой к чату
+- moderation_logs: история модерации с привязкой к чату
+- mute_log: история мутов с привязкой к чату
 - rules: правила чата
 - user_attempts: попытки пользователей при проверке правил
+
+Привязка к чату: chat_id — уникальный идентификатор чата Telegram.
+Большинство таблиц содержат chat_id для разделения данных между чатами.
 """
 
 import logging
@@ -45,33 +48,38 @@ class Database:
             )
         ''')
 
-        # Whitelist — уровень 1 (авто) и уровень 2 (ручной)
+        # Whitelist — level 1 (авто) и level 2 (ручной), привязка к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS whitelist (
-                user_id INTEGER PRIMARY KEY,
+                user_id INTEGER,
+                chat_id INTEGER,
                 username TEXT,
                 level INTEGER NOT NULL DEFAULT 1,
                 added_by INTEGER,
-                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, chat_id)
             )
         ''')
 
-        # Чёрный список
+        # Чёрный список — привязка к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS blacklist (
-                user_id INTEGER PRIMARY KEY,
+                user_id INTEGER,
+                chat_id INTEGER,
                 username TEXT,
                 reason TEXT,
                 mode TEXT DEFAULT 'reject',
                 added_by INTEGER,
-                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, chat_id)
             )
         ''')
 
-        # Лог заявок на вход
+        # Лог заявок на вход — с привязкой к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS join_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 action TEXT NOT NULL,
@@ -81,10 +89,11 @@ class Database:
             )
         ''')
 
-        # Лог модерации
+        # Лог модерации — с привязкой к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS moderation_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 action TEXT NOT NULL,
@@ -95,10 +104,11 @@ class Database:
             )
         ''')
 
-        # Лог мутов
+        # Лог мутов — с привязкой к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS mute_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 muted_until TIMESTAMP,
@@ -108,7 +118,7 @@ class Database:
             )
         ''')
 
-        # Правила чата
+        # Правила чата — общие для всех
         conn.execute('''
             CREATE TABLE IF NOT EXISTS rules (
                 id INTEGER PRIMARY KEY DEFAULT 1,
@@ -117,14 +127,15 @@ class Database:
             )
         ''')
 
-        # Попытки пользователей при проверке правил
+        # Попытки пользователей при проверке правил — привязка к чату
         conn.execute('''
             CREATE TABLE IF NOT EXISTS user_attempts (
-                user_id INTEGER PRIMARY KEY,
-                chat_id INTEGER NOT NULL,
+                user_id INTEGER,
+                chat_id INTEGER,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_attempt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                passed INTEGER NOT NULL DEFAULT 0
+                passed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, chat_id)
             )
         ''')
 
@@ -169,9 +180,7 @@ class Database:
         """
         conn = self._get_conn()
         now = datetime.now(timezone.utc).isoformat()
-        # Удаляем старых
         conn.execute('DELETE FROM admins')
-        # Вставляем новых
         for uid, uname in admins_data:
             conn.execute(
                 'INSERT INTO admins (user_id, username, synced_at) VALUES (?, ?, ?)',
@@ -183,7 +192,6 @@ class Database:
         """Добавить пользователя в админы (если ещё нет)."""
         conn = self._get_conn()
         now = datetime.now(timezone.utc).isoformat()
-        # Проверяем, есть ли уже
         existing = conn.execute('SELECT 1 FROM admins WHERE user_id = ?', (user_id,)).fetchone()
         if not existing:
             conn.execute(
@@ -214,7 +222,6 @@ class Database:
             administrators = await bot.get_chat_administrators(chat_id)
             admins_data = []
             for admin in administrators:
-                # creator или administrator
                 user = admin.user
                 username = user.username
                 admins_data.append((user.id, username))
@@ -228,71 +235,79 @@ class Database:
             return 0
 
     # ========================================================
-    # WHITELIST
+    # WHITELIST — привязка к чату
     # ========================================================
 
     async def add_to_whitelist(self, user_id: int, username: Optional[str] = None,
-                               level: int = 1, added_by: Optional[int] = None):
+                               level: int = 1, added_by: Optional[int] = None,
+                               chat_id: Optional[int] = None):
         conn = self._get_conn()
         conn.execute(
-            'INSERT OR IGNORE INTO whitelist (user_id, username, level, added_by) VALUES (?, ?, ?, ?)',
-            (user_id, username, level, added_by)
+            'INSERT OR IGNORE INTO whitelist (user_id, chat_id, username, level, added_by) VALUES (?, ?, ?, ?, ?)',
+            (user_id, chat_id, username, level, added_by)
         )
         conn.commit()
 
-    async def set_whitelist_level(self, user_id: int, level: int):
-        """Установить уровень белого списка (1 или 2)."""
+    async def remove_from_whitelist(self, user_id: int, chat_id: Optional[int] = None):
         conn = self._get_conn()
-        conn.execute(
-            'UPDATE whitelist SET level = ? WHERE user_id = ?',
-            (level, user_id)
-        )
+        if chat_id is not None:
+            conn.execute('DELETE FROM whitelist WHERE user_id = ? AND chat_id = ?', (user_id, chat_id))
+        else:
+            conn.execute('DELETE FROM whitelist WHERE user_id = ?', (user_id,))
         conn.commit()
 
-    async def remove_from_whitelist(self, user_id: int):
-        conn = self._get_conn()
-        conn.execute('DELETE FROM whitelist WHERE user_id = ?', (user_id,))
-        conn.commit()
-
-    async def is_whitelisted(self, user_id: int) -> Optional[int]:
+    async def is_whitelisted(self, user_id: int, chat_id: Optional[int] = None) -> Optional[int]:
         """Возвращает уровень белого списка или None."""
         conn = self._get_conn()
-        cursor = conn.execute('SELECT level FROM whitelist WHERE user_id = ?', (user_id,))
+        if chat_id is not None:
+            cursor = conn.execute('SELECT level FROM whitelist WHERE user_id = ? AND chat_id = ?', (user_id, chat_id))
+        else:
+            cursor = conn.execute('SELECT level FROM whitelist WHERE user_id = ?', (user_id,))
         row = cursor.fetchone()
         return row['level'] if row else None
 
-    async def get_whitelist(self) -> list:
+    async def get_whitelist(self, chat_id: Optional[int] = None) -> list:
         conn = self._get_conn()
+        if chat_id is not None:
+            return list(conn.execute('SELECT * FROM whitelist WHERE chat_id = ? ORDER BY level, user_id', (chat_id,)).fetchall())
         return list(conn.execute('SELECT * FROM whitelist ORDER BY level, user_id').fetchall())
 
     # ========================================================
-    # BLACKLIST
+    # BLACKLIST — привязка к чату
     # ========================================================
 
     async def add_to_blacklist(self, user_id: int, username: Optional[str] = None,
                                reason: Optional[str] = None, mode: str = 'reject',
-                               added_by: Optional[int] = None):
+                               added_by: Optional[int] = None, chat_id: Optional[int] = None):
         conn = self._get_conn()
         conn.execute(
-            '''INSERT OR IGNORE INTO blacklist 
-               (user_id, username, reason, mode, added_by) VALUES (?, ?, ?, ?, ?)''',
-            (user_id, username, reason, mode, added_by)
+            '''INSERT OR IGNORE INTO blacklist (user_id, chat_id, username, reason, mode, added_by) 
+               VALUES (?, ?, ?, ?, ?, ?)''',
+            (user_id, chat_id, username, reason, mode, added_by)
         )
         conn.commit()
 
-    async def remove_from_blacklist(self, user_id: int):
+    async def remove_from_blacklist(self, user_id: int, chat_id: Optional[int] = None):
         conn = self._get_conn()
-        conn.execute('DELETE FROM blacklist WHERE user_id = ?', (user_id,))
+        if chat_id is not None:
+            conn.execute('DELETE FROM blacklist WHERE user_id = ? AND chat_id = ?', (user_id, chat_id))
+        else:
+            conn.execute('DELETE FROM blacklist WHERE user_id = ?', (user_id,))
         conn.commit()
 
-    async def is_blacklisted(self, user_id: int) -> Optional[str]:
+    async def is_blacklisted(self, user_id: int, chat_id: Optional[int] = None) -> Optional[str]:
         conn = self._get_conn()
-        cursor = conn.execute('SELECT mode FROM blacklist WHERE user_id = ?', (user_id,))
+        if chat_id is not None:
+            cursor = conn.execute('SELECT mode FROM blacklist WHERE user_id = ? AND chat_id = ?', (user_id, chat_id))
+        else:
+            cursor = conn.execute('SELECT mode FROM blacklist WHERE user_id = ?', (user_id,))
         row = cursor.fetchone()
         return row['mode'] if row else None
 
-    async def get_blacklist(self) -> list:
+    async def get_blacklist(self, chat_id: Optional[int] = None) -> list:
         conn = self._get_conn()
+        if chat_id is not None:
+            return list(conn.execute('SELECT * FROM blacklist WHERE chat_id = ?', (chat_id,)).fetchall())
         return list(conn.execute('SELECT * FROM blacklist').fetchall())
 
     # ========================================================
@@ -334,7 +349,7 @@ class Database:
         conn.commit()
 
     # ========================================================
-    # USER ATTEMPTS (проверка правил)
+    # USER ATTEMPTS (проверка правил) — привязка к чату
     # ========================================================
 
     async def get_user_attempts(self, user_id: int, chat_id: int) -> dict:
@@ -353,7 +368,6 @@ class Database:
         """Увеличить счётчик попыток."""
         conn = self._get_conn()
         now = datetime.now(timezone.utc).isoformat()
-        # Upsert
         existing = conn.execute(
             'SELECT attempts, passed FROM user_attempts WHERE user_id = ? AND chat_id = ?',
             (user_id, chat_id)
@@ -392,59 +406,77 @@ class Database:
         conn.commit()
 
     # ========================================================
-    # JOIN LOGS
+    # JOIN LOGS — с привязкой к чату
     # ========================================================
 
     async def log_join(self, user_id: int, username: Optional[str], action: str,
-                       reason: Optional[str] = None, admin_id: Optional[int] = None):
+                       reason: Optional[str] = None, admin_id: Optional[int] = None,
+                       chat_id: Optional[int] = None):
         conn = self._get_conn()
         conn.execute(
-            'INSERT INTO join_logs (user_id, username, action, reason, admin_id) VALUES (?, ?, ?, ?, ?)',
-            (user_id, username, action, reason, admin_id)
+            'INSERT INTO join_logs (chat_id, user_id, username, action, reason, admin_id) VALUES (?, ?, ?, ?, ?, ?)',
+            (chat_id, user_id, username, action, reason, admin_id)
         )
         conn.commit()
 
-    async def get_join_logs(self, limit: int = 50) -> list:
+    async def get_join_logs(self, limit: int = 50, chat_id: Optional[int] = None) -> list:
         conn = self._get_conn()
+        if chat_id is not None:
+            return list(conn.execute(
+                'SELECT * FROM join_logs WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?',
+                (chat_id, limit)
+            ).fetchall())
         return list(conn.execute(
             'SELECT * FROM join_logs ORDER BY created_at DESC LIMIT ?', (limit,)
         ).fetchall())
 
     # ========================================================
-    # MODERATION LOGS
+    # MODERATION LOGS — с привязкой к чату
     # ========================================================
 
     async def log_moderation(self, user_id: int, username: Optional[str], action: str,
                              reason: Optional[str] = None, admin_id: Optional[int] = None,
-                             message_id: Optional[int] = None):
+                             message_id: Optional[int] = None,
+                             chat_id: Optional[int] = None):
         conn = self._get_conn()
         conn.execute(
-            'INSERT INTO moderation_logs (user_id, username, action, reason, admin_id, message_id) VALUES (?, ?, ?, ?, ?, ?)',
-            (user_id, username, action, reason, admin_id, message_id)
+            'INSERT INTO moderation_logs (chat_id, user_id, username, action, reason, admin_id, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (chat_id, user_id, username, action, reason, admin_id, message_id)
         )
         conn.commit()
 
-    async def get_moderation_logs(self, limit: int = 50) -> list:
+    async def get_moderation_logs(self, limit: int = 50, chat_id: Optional[int] = None) -> list:
         conn = self._get_conn()
+        if chat_id is not None:
+            return list(conn.execute(
+                'SELECT * FROM moderation_logs WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?',
+                (chat_id, limit)
+            ).fetchall())
         return list(conn.execute(
             'SELECT * FROM moderation_logs ORDER BY created_at DESC LIMIT ?', (limit,)
         ).fetchall())
 
     # ========================================================
-    # MUTE LOG
+    # MUTE LOG — с привязкой к чату
     # ========================================================
 
     async def log_mute(self, user_id: int, username: Optional[str], muted_until: str,
-                       reason: Optional[str] = None, admin_id: Optional[int] = None):
+                       reason: Optional[str] = None, admin_id: Optional[int] = None,
+                       chat_id: Optional[int] = None):
         conn = self._get_conn()
         conn.execute(
-            'INSERT INTO mute_log (user_id, username, muted_until, reason, admin_id) VALUES (?, ?, ?, ?, ?)',
-            (user_id, username, muted_until, reason, admin_id)
+            'INSERT INTO mute_log (chat_id, user_id, username, muted_until, reason, admin_id) VALUES (?, ?, ?, ?, ?, ?)',
+            (chat_id, user_id, username, muted_until, reason, admin_id)
         )
         conn.commit()
 
-    async def get_mute_log(self, limit: int = 50) -> list:
+    async def get_mute_log(self, limit: int = 50, chat_id: Optional[int] = None) -> list:
         conn = self._get_conn()
+        if chat_id is not None:
+            return list(conn.execute(
+                'SELECT * FROM mute_log WHERE chat_id = ? ORDER BY created_at DESC LIMIT ?',
+                (chat_id, limit)
+            ).fetchall())
         return list(conn.execute(
             'SELECT * FROM mute_log ORDER BY created_at DESC LIMIT ?', (limit,)
         ).fetchall())

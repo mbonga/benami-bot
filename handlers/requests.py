@@ -42,7 +42,7 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
     logger.info("Заявка на вход: user=%s action=%s", user.id, new_member.status)
 
     # --- Чёрный список (локальный) ---
-    blacklist_mode = await db.is_blacklisted(user.id)
+    blacklist_mode = await db.is_blacklisted(user.id, chat.id)
     if blacklist_mode == "reject_and_ban":
         await _deny_and_ban(chat.id, user, event.from_user, "Чёрный список (reject_and_ban)", bot, db)
         return
@@ -62,7 +62,7 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
                 return
 
     # --- Белый список ---
-    wl_level = await db.is_whitelisted(user.id)
+    wl_level = await db.is_whitelisted(user.id, chat.id)
     if wl_level == 2:
         # L2: одобрить + сделать админом + приветствие видно всем
         await _approve_and_promote_l2(chat.id, user, event.from_user, bot, db)
@@ -74,7 +74,7 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
 
     # --- Обычная проверка: кнопка + Крым Россия ---
     await _initiate_rules_check(chat.id, user, event.from_user, bot, db, config)
-    await db.log_join(user.id, user.username, "PENDING", "Задача: принять правила", bot.me.id if hasattr(bot, 'me') else None)
+    await db.log_join(user.id, user.username, "PENDING", "Задача: принять правила", bot.me.id if hasattr(bot, 'me') else None, chat.id)
 
 
 async def _check_cas_blacklist(user_id: int, api_key: str, url: str, bot: types.Bot) -> bool:
@@ -99,7 +99,7 @@ async def _approve_and_promote_l2(chat_id: int, user: types.User, source_user: t
     """Одобрить L2, сделать админом и поприветствовать (видно всем)."""
     try:
         await bot.approve_chat_join_request(chat_id, user.id)
-        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L2)", source_user.id if source_user else None)
+        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L2)", source_user.id if source_user else None, chat_id)
         
         # Добавить в админы
         await db.add_to_admins(user.id, user.username)
@@ -119,7 +119,7 @@ async def _approve_and_greet_l1(chat_id: int, user: types.User, source_user: typ
     """Одобрить L1 и поприветствовать (видно всем)."""
     try:
         await bot.approve_chat_join_request(chat_id, user.id)
-        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L1)", source_user.id if source_user else None)
+        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L1)", source_user.id if source_user else None, chat_id)
         
         # Приветствие видно всем в чате
         await bot.send_message(
@@ -135,7 +135,7 @@ async def _approve_and_greet_l1(chat_id: int, user: types.User, source_user: typ
 async def _deny_join_request(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
     try:
         await bot.deny_chat_join_request(chat_id, user.id)
-        await db.log_join(user.id, user.username, "REJECTED", reason, source_user.id if source_user else None)
+        await db.log_join(user.id, user.username, "REJECTED", reason, source_user.id if source_user else None, chat_id)
     except Exception as e:
         logger.error("Ошибка отклонения: %s", e)
 
@@ -145,7 +145,7 @@ async def _deny_and_ban(chat_id: int, user: types.User, source_user: types.User,
         await bot.deny_chat_join_request(chat_id, user.id)
         await bot.ban_chat_member(chat_id, user.id)
         await bot.unban_chat_member(chat_id, user.id)
-        await db.log_join(user.id, user.username, "REJECTED_AND_BANNED", reason, source_user.id if source_user else None)
+        await db.log_join(user.id, user.username, "REJECTED_AND_BANNED", reason, source_user.id if source_user else None, chat_id)
     except Exception as e:
         logger.error("Ошибка бан+отклонение: %s", e)
 
@@ -299,7 +299,7 @@ async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
         del active_checks[user_id]
 
         await db.mark_passed(user_id, chat_id)
-        await db.add_to_whitelist(user_id, message.from_user.username, level=1, added_by=user_id)
+        await db.add_to_whitelist(user_id, message.from_user.username, level=1, added_by=user_id, chat_id=chat_id)
         await db.reset_attempts(user_id, chat_id)
 
         await bot.approve_chat_join_request(chat_id, user_id)
@@ -337,57 +337,8 @@ async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
             await bot.deny_chat_join_request(chat_id, user_id)
             await db.reset_attempts(user_id, chat_id)
             await db.log_join(user_id, message.from_user.username, "REJECTED",
-                            f"Исчерпаны попытки ({MAX_ATTEMPTS})", bot.me.id if hasattr(bot, 'me') else None)
+                            f"Исчерпаны попытки ({MAX_ATTEMPTS})", bot.me.id if hasattr(bot, 'me') else None, chat_id)
             logger.info("Пользователь %s исчерпал попытки", user_id)
-
-
-@router.message(Command("approve"))
-async def cmd_approve(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав")
-
-    target = command.args.strip()
-    if not target:
-        return await message.answer("Использование: `/approve user_id`")
-
-    try:
-        user_id = int(target)
-    except ValueError:
-        return await message.answer("⛔ Неверный user_id")
-
-    for chat_id in config.get('chats', []):
-        try:
-            await bot.approve_chat_join_request(chat_id, user_id)
-        except Exception as e:
-            return await message.answer(f"⛔ Ошибка: {e}")
-
-    await db.log_join(user_id, None, "APPROVED", "Ручное одобрение", message.from_user.id)
-    await message.answer(f"✅ Заявка {user_id} одобрена")
-
-
-@router.message(Command("reject"))
-async def cmd_reject(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав")
-
-    args = command.args.strip().split(max=1)
-    if not args:
-        return await message.answer("Использование: `/reject user_id [причина]`")
-
-    try:
-        user_id = int(args[0])
-    except ValueError:
-        return await message.answer("⛔ Неверный user_id")
-
-    reason = args[1] if len(args) > 1 else "Ручное отклонение"
-    for chat_id in config.get('chats', []):
-        try:
-            await bot.deny_chat_join_request(chat_id, user_id)
-        except Exception as e:
-            logger.warning("Ошибка отклонения в чате %s: %s", chat_id, e)
-
-    await db.log_join(user_id, None, "REJECTED", reason, message.from_user.id)
-    await message.answer(f"❌ Заявка {user_id} отклонена: {reason}")
 
 
 async def _is_admin(user_id: int, db) -> bool:

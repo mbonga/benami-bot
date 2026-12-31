@@ -12,20 +12,12 @@
 chats:
   - -100XXXXXXXXXX    # chat_id 1 (replace with actual)
 
-# Admins are read from the chat administrator list automatically.
-# This field is kept for backwards compatibility but is no longer used.
-# admins: []
-
-# Join request settings
-join_requests:
-  # Mode: "hybrid" — whitelist auto-approve, blacklist auto-reject, others manual
-  #        "manual" — all requests go to admin for approval
-  #        "auto_whitelist" — auto-approve level-2 whitelisted, manual for others
-  #        "auto_reject_blacklist" — auto-reject blacklisted, manual for others
-  mode: "hybrid"
-
-  # Forward join requests to admin(s) for manual review
-  notify_admin: true
+# CAS Blacklist — внешний чёрный список
+# Если enabled: false — проверка CAS пропускается
+cas:
+  enabled: false
+  api_key: "your_cas_api_key"
+  url: "https://cas-api.example.com/check"
 
 # Moderation settings
 moderation:
@@ -41,13 +33,13 @@ moderation:
   # Profanity filter — regex pattern
   profanity:
     enabled: true
-    # Comprehensive Russian profanity regex (i flag applied via re.IGNORECASE in code)
+    # Comprehensive Russian profanity regex (re.IGNORECASE applied in code)
     pattern: '^.*\b((у|[нз]а|(хитро|не)?вз?[ыьъ]|с[ьъ]|(и|ра)[зс]?(о[тб]|под)[ьъ]?(.\B)+?[оаеи])?-?([её]б(?!о[рй])|и[пб][ае][тц]).*?|(н[иеа]|[дп]о|ра[зс]|з?а|с(ме)?|о(т|дно)?|апч)?-?ху([яйиеёю]|ли(?!ган)).*?|(в[зы]|(три|два|четыре)жды|(н|сук)а)?-?[б6]л(я(?!(х|ш[кн]|мб)[ауеыио]).*?|[еэ][дт]ь?)|(ра[сз]|[зн]а|[со]|вы?|п(р[ои]|од)|и[зс]?(о[тб]|под)[ьъ]?)?п[иеё]зд.*?|(за)?п[ие]д[аое]?р((рас)?(и(ли)?[нщктл]ь?)?(о(ч[еи])?)?к|юг)[ауеы]?|манд([ауеы]|ой|[ао]вошь?(е?к[ауе])?|юк(?:ов|[ауи])?)|муд([аио].*?|е?н([ьюия]|ей))|мля([тд]ь)?|лять|([нз]а|по)х|м[ао]л[ао]фь[яию])\b.*$'
 
   # Message frequency
   frequency:
     max_per_minute: 10
 
-# Blacklist modes
+# Blacklist default mode
 blacklist:
   mode: "reject_and_ban"

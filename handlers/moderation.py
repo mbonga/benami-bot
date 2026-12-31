@@ -5,12 +5,15 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from aiogram import F, Router, types
 from aiogram.filters import Command, CommandObject
 
 router = Router()
 logger = logging.getLogger(__name__)
+
+MSK = ZoneInfo("Europe/Moscow")
 
 # Хранилище для отслеживания частоты сообщений (в памяти)
 message_counts: dict[int, list[datetime]] = {}
@@ -95,8 +98,9 @@ async def cmd_warn(message: types.Message, command: CommandObject, bot: types.Bo
     if not reason:
         return await message.answer("⚠️ Стража не выносит предупреждений без причины. Укажи её: /warn @user причина")
 
+    chat_id = message.chat.id
     # Лог
-    await db.log_moderation(target_user.id, target_username, "WARN", reason, message.from_user.id)
+    await db.log_moderation(target_user.id, target_username, "WARN", reason, message.from_user.id, chat_id)
 
     # Сообщение нарушителю
     await bot.send_message(
@@ -147,7 +151,6 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bo
             reason = ""
 
     # Разрешаем target (реплай или аргумент)
-    # Нужно пересобрать аргументы без target_name для _resolve_target
     remaining_args = ' '.join(args[1:]) if args else ""
     resolved = await _resolve_target(message, bot, db, target_name)
     target_user = resolved["user"]
@@ -168,11 +171,12 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bo
         duration = timedelta()
         is_eternal = True
 
+    chat_id = message.chat.id
     try:
         # Баним (chat_restrict)
         if is_eternal:
             await bot.restrict_chat_member(
-                message.chat.id,
+                chat_id,
                 target_user.id,
                 types.ChatPermissions(
                     can_send_messages=False,
@@ -190,15 +194,14 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bo
                     can_pin_messages=False,
                 ),
             )
-            await db.log_mute(target_user.id, target_username, None, reason, message.from_user.id)
+            await db.log_mute(target_user.id, target_username, None, reason, message.from_user.id, chat_id)
             await message.answer(f"🔇 {await _user_mention(target_user)}, голос у тебя отнят до особого распоряжения стражи. Причина: {reason}.")
 
-            # Запланируем размут (отменяемый)
             # Нет конечной даты — размут только по /unmute
         else:
-            muted_until = datetime.now(timezone.utc) + duration
+            muted_until = datetime.now(MSK) + duration
             await bot.restrict_chat_member(
-                message.chat.id,
+                chat_id,
                 target_user.id,
                 types.ChatPermissions(
                     can_send_messages=False,
@@ -217,11 +220,11 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bo
                 ),
                 until_date=int(muted_until.timestamp()),
             )
-            await db.log_mute(target_user.id, target_username, muted_until.isoformat(), reason, message.from_user.id)
+            await db.log_mute(target_user.id, target_username, muted_until.isoformat(), reason, message.from_user.id, chat_id)
             await message.answer(f"🔇 {await _user_mention(target_user)}, рот на замок. Ты лишён голоса на {duration_str}. Причина: {reason}. Стража не спит.")
 
             # Планируем размут
-            asyncio.create_task(_unmute_task(bot, message.chat.id, target_user.id, duration, db, reason, message.from_user.id))
+            asyncio.create_task(_unmute_task(bot, chat_id, target_user.id, duration, db, reason, message.from_user.id))
     except Exception as e:
         return await message.answer(f"⛔ Ошибка при мути: {e}")
 
@@ -257,8 +260,9 @@ async def cmd_ban(message: types.Message, command: CommandObject, bot: types.Bot
         return await message.answer("🛡️ Стража не поднимает руку на стражу. Изгнание отменено.")
 
     try:
-        await bot.ban_chat_member(message.chat.id, target_user.id)
-        await db.log_moderation(target_user.id, target_username, "BAN", reason, message.from_user.id)
+        chat_id = message.chat.id
+        await bot.ban_chat_member(chat_id, target_user.id)
+        await db.log_moderation(target_user.id, target_username, "BAN", reason, message.from_user.id, chat_id)
         await message.answer(f"🚪 {await _user_mention(target_user)} изгнан из дворца. Причина: {reason}. Ворота за тобой закрыты.")
     except Exception as e:
         return await message.answer(f"⛔ Ошибка при бане: {e}")
@@ -291,8 +295,9 @@ async def cmd_kick(message: types.Message, command: CommandObject, bot: types.Bo
         reason = "Не указана"
 
     try:
-        await bot.kick_chat_member(message.chat.id, target_user.id)
-        await db.log_moderation(target_user.id, target_username, "KICK", reason, message.from_user.id)
+        chat_id = message.chat.id
+        await bot.kick_chat_member(chat_id, target_user.id)
+        await db.log_moderation(target_user.id, target_username, "KICK", reason, message.from_user.id, chat_id)
         await message.answer(f"🚶 {await _user_mention(target_user)} выдворен за ворота. Причина: {reason}. Вернуться сможешь, но проверку пройдёшь заново.")
     except Exception as e:
         return await message.answer(f"⛔ Ошибка при кике: {e}")
@@ -359,7 +364,7 @@ async def message_moderation(message: types.Message, bot: types.Bot, db, config)
     links_config = config.get('moderation', {}).get('links', {})
     if links_config.get('allow') is False:
         if re.search(r'https?://', text):
-            await _handle_links(message, bot, db, links_config)
+            await _handle_links(message, bot, db)
             return
 
     # Проверка матов (по regex pattern из config)
@@ -369,14 +374,14 @@ async def message_moderation(message: types.Message, bot: types.Bot, db, config)
         if pattern:
             try:
                 if re.search(pattern, text, re.IGNORECASE):
-                    await _handle_profanity(message, bot, db, profanity_config)
+                    await _handle_profanity(message, bot, db)
                     return
             except re.error as e:
                 logger.error("Неверный regex pattern для профанити: %s", e)
         else:
             words = profanity_config.get('words', [])
             if words and any(word.lower() in text.lower() for word in words):
-                await _handle_profanity(message, bot, db, profanity_config)
+                await _handle_profanity(message, bot, db)
                 return
 
     # Проверка частоты сообщений
@@ -392,7 +397,7 @@ async def message_moderation(message: types.Message, bot: types.Bot, db, config)
 
 async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: types.Message, bot: types.Bot) -> bool:
     """Проверка на спам (частые сообщения)."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(MSK)
     if user_id not in message_counts:
         message_counts[user_id] = []
 
@@ -400,7 +405,7 @@ async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: typ
     message_counts[user_id] = [t for t in message_counts[user_id] if t > cutoff]
 
     if len(message_counts[user_id]) >= max_msgs:
-        await _handle_spam(user_id, message, bot, db, window, max_msgs)
+        await _handle_spam(user_id, message, bot, db)
         return True
 
     message_counts[user_id].append(now)
@@ -409,7 +414,7 @@ async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: typ
 
 async def _check_frequency(user_id: int, max_per_minute: int, db, message: types.Message, bot: types.Bot):
     """Проверка частоты сообщений."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(MSK)
     if user_id not in message_counts:
         message_counts[user_id] = []
 
@@ -420,37 +425,40 @@ async def _check_frequency(user_id: int, max_per_minute: int, db, message: types
         await _handle_frequency(user_id, message, bot, db, max_per_minute)
 
 
-async def _handle_links(message: types.Message, bot: types.Bot, db, config):
+async def _handle_links(message: types.Message, bot: types.Bot, db):
     """Обработка ссылок."""
     user_id = message.from_user.id
-    await db.log_moderation(user_id, get_username(message.from_user), "LINK_BLOCK", "Запрещённые ссылки", message.from_user.id, message.message_id)
+    chat_id = message.chat.id
+    await db.log_moderation(user_id, get_username(message.from_user), "LINK_BLOCK", "Запрещённые ссылки", message.from_user.id, chat_id, message.message_id)
     await message.delete()
     await bot.send_message(
-        message.chat.id,
+        chat_id,
         "🔗 Ссылки запрещены. Удалено ваше сообщение.",
         reply_to_message_id=message.message_id,
     )
 
 
-async def _handle_profanity(message: types.Message, bot: types.Bot, db, config):
+async def _handle_profanity(message: types.Message, bot: types.Bot, db):
     """Обработка мата."""
     user_id = message.from_user.id
-    await db.log_moderation(user_id, get_username(message.from_user), "PROFANITY", "Неприемлемый контент", message.from_user.id, message.message_id)
+    chat_id = message.chat.id
+    await db.log_moderation(user_id, get_username(message.from_user), "PROFANITY", "Неприемлемый контент", message.from_user.id, chat_id, message.message_id)
     await message.delete()
     await bot.send_message(
-        message.chat.id,
+        chat_id,
         "⚠️ Сообщение удалено за неприемлемый контент.",
         reply_to_message_id=message.message_id,
     )
 
 
-async def _handle_spam(user_id: int, message: types.Message, bot: types.Bot, db, window: int, max_msgs: int):
+async def _handle_spam(user_id: int, message: types.Message, bot: types.Bot, db):
     """Обработка спама."""
     username = get_username(message.from_user)
-    await db.log_moderation(user_id, username, "SPAM", f"Спам: {max_msgs} сообщений за {window} сек", message.from_user.id, message.message_id)
+    chat_id = message.chat.id
+    await db.log_moderation(user_id, username, "SPAM", "Спам: превышение частоты", message.from_user.id, chat_id, message.message_id)
     await message.delete()
     await bot.send_message(
-        message.chat.id,
+        chat_id,
         "⛔ Спам обнаружен. Сообщение удалено.",
         reply_to_message_id=message.message_id,
     )
@@ -459,10 +467,11 @@ async def _handle_spam(user_id: int, message: types.Message, bot: types.Bot, db,
 async def _handle_frequency(user_id: int, message: types.Message, bot: types.Bot, db, max_per_min: int):
     """Обработка частых сообщений."""
     username = get_username(message.from_user)
-    await db.log_moderation(user_id, username, "FREQUENCY", f"Частые сообщения: {max_per_min}/мин", message.from_user.id, message.message_id)
+    chat_id = message.chat.id
+    await db.log_moderation(user_id, username, "FREQUENCY", f"Частые сообщения: {max_per_min}/мин", message.from_user.id, chat_id, message.message_id)
     await message.delete()
     await bot.send_message(
-        message.chat.id,
+        chat_id,
         "⛔ Слишком частые сообщения. Удалено.",
         reply_to_message_id=message.message_id,
     )
@@ -472,8 +481,26 @@ async def _unmute_task(bot: types.Bot, chat_id: int, user_id: int, duration: tim
     """Размут пользователя после истечения срока."""
     await asyncio.sleep(duration.total_seconds())
     try:
-        await bot.unban_chat_member(chat_id, user_id)
-        await db.log_moderation(user_id, None, "UNMUTE", f"Размут после: {reason}", admin_id)
+        await bot.restrict_chat_member(
+            chat_id,
+            user_id,
+            types.ChatPermissions(
+                can_send_messages=True,
+                can_send_audios=True,
+                can_send_documents=True,
+                can_send_photos=True,
+                can_send_videos=True,
+                can_send_video_notes=True,
+                can_send_voice_notes=True,
+                can_send_polls=True,
+                can_send_other_messages=True,
+                can_add_web_page_previews=True,
+                can_change_info=True,
+                can_invite_users=True,
+                can_pin_messages=True,
+            ),
+        )
+        await db.log_moderation(user_id, None, "UNMUTE", f"Размут после: {reason}", admin_id, chat_id)
         logger.info("Пользователь %s размучен", user_id)
     except Exception as e:
         logger.warning("Ошибка при размуте: %s", e)

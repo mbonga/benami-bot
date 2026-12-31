@@ -1,6 +1,5 @@
 """Хендлеры команд администраторов и владельца."""
 
-import asyncio
 import logging
 from typing import Optional
 
@@ -15,16 +14,18 @@ logger = logging.getLogger(__name__)
 editing_users: dict[int, dict] = {}
 
 
+# ============================================================
+# /refresh — перечитать админов из чата
+# ============================================================
+
 @router.message(Command("refresh"))
 async def cmd_refresh(message: types.Message, bot: types.Bot, db, config):
     """Обновить список админов из чата: /refresh"""
     chat_id = message.chat.id
 
-    # Проверяем что пользователь — админ
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
 
-    # Проверяем что это наш чат
     if chat_id not in config.get('chats', []):
         return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
 
@@ -32,16 +33,28 @@ async def cmd_refresh(message: types.Message, bot: types.Bot, db, config):
     await message.answer(f"✅ Обновлён список админов: {count} администраторов")
 
 
+# ============================================================
+# /blacklist — в чёрный список (конкретный чат)
+# ============================================================
+
 @router.message(Command("blacklist"))
 async def cmd_blacklist(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
     """Добавить в чёрный список: /blacklist @user [mode] [reason]"""
+    chat_id = message.chat.id
+
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
 
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
+
     args = command.args.strip().split()
     if not args:
-        return await message.answer("Использование: `/blacklist @user [mode] [reason]`\n"
-                                   "Modes: reject, reject_and_ban")
+        return await message.answer(
+            f"Использование: `/blacklist @user [mode] [reason]`\n"
+            f"Режимы: reject, reject_and_ban\n"
+            f"Чат: {chat_id}"
+        )
 
     target = args[0]
     mode = args[1] if len(args) > 1 else config.get('blacklist', {}).get('mode', 'reject')
@@ -55,51 +68,38 @@ async def cmd_blacklist(message: types.Message, command: CommandObject, bot: typ
     except Exception as e:
         return await message.answer(f"⛔ Не удалось найти пользователя: {e}")
 
-    await db.add_to_blacklist(user.id, user.username, reason, mode, message.from_user.id)
+    await db.add_to_blacklist(user.id, user.username, reason, mode, message.from_user.id, chat_id)
 
     mode_text = "reject_and_ban" if mode == "reject_and_ban" else "reject"
     reason_text = f"\nПричина: {reason}" if reason else ""
     await message.answer(
-        f"🚫 Пользователь [{user.first_name}](tg://user?id={user.id}) добавлен в чёрный список "
-        f"(режим: {mode_text}){reason_text}"
+        f"🚫 [{user.first_name}](tg://user?id={user.id}) в чёрном списке чата {chat_id}\n"
+        f"Режим: {mode_text}{reason_text}"
     )
 
-    # Если режим reject_and_ban и пользователь уже в чате — баним
+    # Если reject_and_ban — забанить в этом чате
     if mode == "reject_and_ban":
-        for cid in config.get('chats', []):
-            try:
-                await bot.ban_chat_member(cid, user.id)
-            except Exception as e:
-                logger.warning(f"Не удалось забанить {user.id} в чате {cid}: {e}")
-
-
-@router.message(Command("unblacklist"))
-async def cmd_unblacklist(message: types.Message, command: CommandObject, db, config):
-    """Удалить из чёрного списка: /unblacklist @user"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав для этой команды")
-
-    target = command.args.strip() if command.args else ""
-    if not target:
-        return await message.answer("Использование: `/unblacklist @username` или `/unblacklist 123456789`")
-
-    try:
-        user = await bot.get_chat(int(target))
-    except:
         try:
-            user = await bot.get_chat(target[1:])
-        except:
-            return await message.answer("⛔ Не удалось найти пользователя")
+            await bot.ban_chat_member(chat_id, user.id)
+            await bot.unban_chat_member(chat_id, user.id)
+        except Exception as e:
+            logger.warning("Не удалось забанить %s в чате %s: %s", user.id, chat_id, e)
 
-    await db.remove_from_blacklist(user.id)
-    await message.answer(f"✅ Пользователь [{user.first_name}](tg://user?id={user.id}) удалён из чёрного списка")
 
+# ============================================================
+# /removeblacklist — убрать из чёрного списка (конкретный чат)
+# ============================================================
 
 @router.message(Command("removeblacklist"))
-async def cmd_remove_blacklist(message: types.Message, command: CommandObject, db, config):
+async def cmd_remove_blacklist(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
     """Удалить из чёрного списка: /removeblacklist @user"""
+    chat_id = message.chat.id
+
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
+
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
 
     target = command.args.strip() if command.args else ""
     if not target:
@@ -113,20 +113,52 @@ async def cmd_remove_blacklist(message: types.Message, command: CommandObject, d
         except:
             return await message.answer("⛔ Не удалось найти пользователя")
 
-    await db.remove_from_blacklist(user.id)
-    await db.log_moderation(user.id, user.username, "BLACKLIST_REMOVE", admin_id=message.from_user.id)
-    await message.answer(f"✅ [{user.first_name}](tg://user?id={user.id}) удалён из чёрного списка")
+    await db.remove_from_blacklist(user.id, chat_id)
+    await message.answer(f"✅ [{user.first_name}](tg://user?id={user.id}) удалён из чёрного списка чата {chat_id}")
 
+
+# ============================================================
+# /whitelist — белый список (конкретный чат)
+# ============================================================
+
+@router.message(Command("whitelist"))
+async def cmd_whitelist_list(message: types.Message, db, config):
+    """Показать белый список: /whitelist"""
+    chat_id = message.chat.id
+
+    if not await _is_admin(message.from_user.id, db):
+        return await message.answer("⛔ У вас нет прав для этой команды")
+
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
+
+    users = await db.get_whitelist(chat_id)
+    if not users:
+        return await message.answer(f"Белый список пуст (чат {chat_id})")
+
+    text = f"📋 Белый список чата {chat_id}:\n\n"
+    for user in users:
+        name = f"@{user['username']}" if user['username'] else f"ID: {user['user_id']}"
+        lvl = "L2" if user['level'] == 2 else "L1"
+        text += f"• {name} [{lvl}]\n"
+    text += f"\nВсего: {len(users)} (L1: автопроход, L2: автопроход + админ)"
+    await message.answer(text)
+
+
+# ============================================================
+# /promote2 — поднять в белый список L2 (только владелец чата)
+# ============================================================
 
 @router.message(Command("promote2"))
 async def cmd_promote2(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """
-    Продвинуть в белый список уровня 2 (только владелец чата).
-    Команда: /promote2 @user
-    Владелец определяется как admin.status == 'creator'.
-    """
+    """Промоутирует в L2: /promote2 @user"""
+    chat_id = message.chat.id
+
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
+
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
 
     target = command.args.strip() if command.args else ""
     if not target:
@@ -137,26 +169,28 @@ async def cmd_promote2(message: types.Message, command: CommandObject, bot: type
     except Exception as e:
         return await message.answer(f"⛔ Не удалось найти пользователя: {e}")
 
-    # Проверяем что пользователь-вызывающий — создатель чата
-    is_creator = await _is_creator(message.from_user.id, message.chat.id, bot)
-    if not is_creator:
+    if not await _is_creator(message.from_user.id, chat_id, bot):
         return await message.answer("⛔ Эта команда доступна только владельцу чата")
 
-    # Промоутируем в уровень 2
-    await db.add_to_whitelist(user.id, user.username, level=2, added_by=message.from_user.id)
+    await db.add_to_whitelist(user.id, user.username, level=2, added_by=message.from_user.id, chat_id=chat_id)
     await db.log_moderation(user.id, user.username, "WHITELIST_PROMOTE2",
-                           f"Промоутирован владельцем", message.from_user.id)
+                           f"Промоутирован владельцем в чате {chat_id}", message.from_user.id)
     await message.answer(
-        f"✅ [{user.first_name}](tg://user?id={user.id}) добавлен в белый список уровня 2 "
-        f"(автоматический проход проверок)"
+        f"✅ [{user.first_name}](tg://user?id={user.id}) — L2 в чате {chat_id}\n"
+        f"Автопроход проверок + автоматическое добавление в админы"
     )
 
 
 @router.message(Command("removepromote2"))
 async def cmd_remove_promote2(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Удалить из белого списка уровня 2: /removepromote2 @user"""
+    """Убрать из L2: /removepromote2 @user"""
+    chat_id = message.chat.id
+
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
+
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
 
     target = command.args.strip() if command.args else ""
     if not target:
@@ -167,58 +201,46 @@ async def cmd_remove_promote2(message: types.Message, command: CommandObject, bo
     except Exception as e:
         return await message.answer(f"⛔ Не удалось найти пользователя: {e}")
 
-    # Проверяем что пользователь-вызывающий — создатель чата
-    is_creator = await _is_creator(message.from_user.id, message.chat.id, bot)
-    if not is_creator:
+    if not await _is_creator(message.from_user.id, chat_id, bot):
         return await message.answer("⛔ Эта команда доступна только владельцу чата")
 
-    await db.remove_from_whitelist(user.id)
+    await db.remove_from_whitelist(user.id, chat_id)
     await db.log_moderation(user.id, user.username, "WHITELIST_REMOVE",
-                           "Удалён из уровня 2", message.from_user.id)
-    await message.answer(f"✅ [{user.first_name}](tg://user?id={user.id}) удалён из белого списка уровня 2")
+                           "Убран из L2 в чате", message.from_user.id)
+    await message.answer(f"✅ [{user.first_name}](tg://user?id={user.id}) удалён из L2 чата {chat_id}")
 
 
-@router.message(Command("whitelist"))
-async def cmd_whitelist_list(message: types.Message, db, config):
-    """Показать белый список: /whitelist"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("⛔ У вас нет прав для этой команды")
-
-    users = await db.get_whitelist()
-    if not users:
-        return await message.answer("Белый список пуст")
-
-    text = "📋 Белый список:\n\n"
-    for user in users:
-        name = f"@{user['username']}" if user['username'] else f"ID: {user['user_id']}"
-        lvl = "L2" if user['level'] == 2 else "L1"
-        text += f"• {name} [{lvl}]\n"
-    text += f"\nВсего: {len(users)} (L1: auto, L2: manual)"
-    await message.answer(text)
-
+# ============================================================
+# /logs — логи (конкретный чат)
+# ============================================================
 
 @router.message(Command("logs"))
 async def cmd_logs(message: types.Message, command: CommandObject, db, config):
     """Показать логи: /logs [type] [limit]"""
+    chat_id = message.chat.id
+
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
+
+    if chat_id not in config.get('chats', []):
+        return await message.answer("⛔ Эта команда доступна только в управляемых чатах")
 
     args = command.args.strip().split() if command.args else []
     log_type = args[0] if args else "all"
     limit = int(args[1]) if len(args) > 1 else 50
 
     if log_type == "join":
-        logs = await db.get_join_logs(limit)
+        logs = await db.get_join_logs(chat_id, limit)
         if not logs:
-            return await message.answer("Нет записей в логах заявок")
-        text = "📋 Логи заявок на вход:\n\n"
+            return await message.answer("Нет записей в логах заявок (чат " + str(chat_id) + ")")
+        text = "📋 Логи заявок (чат " + str(chat_id) + "):\n\n"
         for log in logs:
             user = log['username'] or str(log['user_id'])
             action = log['action']
             reason = f" ({log['reason']})" if log['reason'] else ""
             text += f"• [{log['created_at']}] {user} → {action}{reason}\n"
     elif log_type == "moderation":
-        logs = await db.get_moderation_logs(limit)
+        logs = await db.get_moderation_logs(chat_id, limit)
         if not logs:
             return await message.answer("Нет записей в логах модерации")
         text = "📋 Логи модерации:\n\n"
@@ -226,24 +248,24 @@ async def cmd_logs(message: types.Message, command: CommandObject, db, config):
             user = log['username'] or str(log['user_id'])
             text += f"• [{log['created_at']}] {user} → {log['action']}: {log['reason']}\n"
     elif log_type == "mute":
-        logs = await db.get_mute_log(limit)
+        logs = await db.get_mute_log(chat_id, limit)
         if not logs:
             return await message.answer("Нет записей в логах мутов")
         text = "📋 Логи мутов:\n\n"
         for log in logs:
             user = log['username'] or str(log['user_id'])
-            text += f"• [{log['created_at']}] {user} → muted until {log['muted_until']}: {log['reason']}\n"
+            text += f"• [{log['created_at']}] {user} → muted: {log['reason']}\n"
     else:
-        text = "📋 Логи:\n\n--- Заявки на вход ---\n"
-        join_logs = await db.get_join_logs(20)
+        text = "📋 Логи (чат " + str(chat_id) + "):\n\n"
+        join_logs = await db.get_join_logs(chat_id, 20)
         if join_logs:
             for log in join_logs:
                 user = log['username'] or str(log['user_id'])
                 text += f"• [{log['created_at']}] {user} → {log['action']}\n"
         else:
-            text += "Пусто\n"
+            text += "Заявок нет\n"
         text += "\n--- Модерация ---\n"
-        mod_logs = await db.get_moderation_logs(20)
+        mod_logs = await db.get_moderation_logs(chat_id, 20)
         if mod_logs:
             for log in mod_logs:
                 user = log['username'] or str(log['user_id'])
@@ -254,22 +276,6 @@ async def cmd_logs(message: types.Message, command: CommandObject, db, config):
     await message.answer(text[:4096])
 
 
-@router.message(Command("reset"))
-async def cmd_reset(message: types.Message, db, config):
-    """Сбросить все данные."""
-    count = await db.get_admins_count()
-    if count == 0:
-        return await message.answer("⛔ Сначала обновите список админов командой /refresh")
-
-    # Только создатель чата может сбрасывать
-    is_creator = await _is_creator(message.from_user.id, message.chat.id, message.bot)
-    if not is_creator:
-        return await message.answer("⛔ Только владелец чата может сбросить данные")
-
-    await db.reset_all()
-    await message.answer("🗑️ Все данные очищены.")
-
-
 # ============================================================
 # /help — ЭФЕМЕРНЫЙ СПИСОК КОМАНД ДЛЯ АДМИНОВ
 # ============================================================
@@ -278,9 +284,9 @@ HELP_TEXT = (
     "🛡️ *Команды стражи:*\n\n"
     "*Управление доступом:*\n"
     "/refresh — перечитать админов из чата\n"
-    "/blacklist @user [mode] [reason] — в чёрный список\n"
+    "/blacklist @user [mode] [reason] — в чёрный список (chat)\n"
     "/removeblacklist @user — из чёрного списка\n"
-    "/whitelist — белый список\n"
+    "/whitelist — белый список текущего чата\n"
     "/promote2 @user — L2 (только владелец)\n"
     "/removepromote2 @user — убрать L2 (только владелец)\n\n"
     "*Модерация:*\n"
@@ -290,12 +296,7 @@ HELP_TEXT = (
     "/ban @user reason — изгнать (нельзя на админа)\n\n"
     "*Правила и логи:*\n"
     "/rules — правила\n"
-    "/logs [type] [limit] — логи\n\n"
-    "*Ручные заявки:*\n"
-    "/approve user_id — одобрить\n"
-    "/reject user_id [reason] — отклонить\n\n"
-    "*Сброс:*\n"
-    "/reset — очистить всё (только владелец)"
+    "/logs [type] [limit] — логи текущего чата\n"
 )
 
 
@@ -305,7 +306,6 @@ async def cmd_help(message: types.Message, db, config):
     if not await _is_admin(message.from_user.id, db):
         return await message.answer("⛔ У вас нет прав для этой команды")
 
-    # Эфемерное сообщение — видно только админу
     await message.answer(HELP_TEXT, parse_mode="Markdown", show_alert=False)
 
 
@@ -313,33 +313,22 @@ async def cmd_help(message: types.Message, db, config):
 # /editrules — РЕДАКТИРОВАНИЕ ПРАВИЛ (ТОЛЬКО ВЛАДЕЛЕЦ)
 # ============================================================
 
-EDIT_RULES_HELP = (
-    "✏️ Редактирование правил:\n\n"
-    "1. Нажмите «Редактировать правила»\n"
-    "2. Отправьте новый текст правил\n"
-    "3. Нажмите «Сохранить» для сохранения\n"
-    "4. Нажмите «Отмена» для выхода"
-)
-
-
 @router.message(Command("editrules"))
 async def cmd_editrules(message: types.Message, bot: types.Bot, db, config):
     """Открыть редактор правил для владельца чата."""
-    # Только владелец
-    is_creator = await _is_creator(message.from_user.id, message.chat.id, bot)
+    chat_id = message.chat.id
+
+    is_creator = await _is_creator(message.from_user.id, chat_id, bot)
     if not is_creator:
         return await message.answer("⛔ Эта команда доступна только владельцу чата")
 
-    # Сохраняем состояние
     editing_users[message.from_user.id] = {
-        "chat_id": message.chat.id,
+        "chat_id": chat_id,
         "state": "waiting_text",
     }
 
-    # Получаем текущие правила
     current_rules = await db.get_rules()
 
-    # Клавиатура редактирования
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="Сохранить правила"), KeyboardButton(text="Отмена")],
@@ -349,9 +338,9 @@ async def cmd_editrules(message: types.Message, bot: types.Bot, db, config):
 
     await message.answer(
         f"✏️ *Редактирование правил*\n\n"
-        f"Текущие правила:\n\n"
+        f"Текущие:\n\n"
         f"{current_rules}\n\n"
-        f"Отправьте новый текст правил или нажмите «Отмена».",
+        f"Отправьте новый текст.",
         parse_mode="Markdown",
         reply_markup=keyboard
     )
@@ -359,10 +348,8 @@ async def cmd_editrules(message: types.Message, bot: types.Bot, db, config):
 
 @router.message(F.text, lambda m, db, config: m.from_user.id in editing_users and editing_users[m.from_user.id].get("state") == "waiting_text")
 async def handle_editrules_text(message: types.Message, db, config):
-    """Обработка текста при редактировании правил."""
     user_id = message.from_user.id
     edit_state = editing_users.get(user_id)
-
     if not edit_state:
         return
 
@@ -376,14 +363,12 @@ async def handle_editrules_text(message: types.Message, db, config):
 
     if text == "Отмена":
         del editing_users[user_id]
-        await message.answer("❌ Редактирование отменено.")
+        await message.answer("❌ Отменено.")
         return
 
-    # Сохраняем временный текст
-    editing_users[user_id]["pending_text"] = text
-    editing_users[user_id]["state"] = "waiting_confirm"
+    edit_state["pending_text"] = text
+    edit_state["state"] = "waiting_confirm"
 
-    # Клавиатура подтверждения
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="✓ Сохранить"), KeyboardButton(text="✕ Отмена")],
@@ -393,9 +378,9 @@ async def handle_editrules_text(message: types.Message, db, config):
 
     preview = text[:500] + ("..." if len(text) > 500 else "")
     await message.answer(
-        f"👁️ *Предпросмотр новых правил:*\n\n"
+        f"👁️ *Предпросмотр:*\n\n"
         f"`{preview}`\n\n"
-        f"Нажмите «✓ Сохранить» для сохранения или «✕ Отмена».",
+        f"«✓ Сохранить» или «✕ Отмена».",
         parse_mode="Markdown",
         reply_markup=keyboard
     )
@@ -403,10 +388,8 @@ async def handle_editrules_text(message: types.Message, db, config):
 
 @router.message(F.text, lambda m, db, config: m.from_user.id in editing_users and editing_users[m.from_user.id].get("state") == "waiting_confirm")
 async def handle_editrules_confirm(message: types.Message, db, config):
-    """Подтверждение сохранения правил."""
     user_id = message.from_user.id
     edit_state = editing_users.get(user_id)
-
     if not edit_state:
         return
 
@@ -416,11 +399,14 @@ async def handle_editrules_confirm(message: types.Message, db, config):
         del editing_users[user_id]
         await message.answer("✅ Правила обновлены!")
         logger.info("Правила обновлены пользователем %s", user_id)
-
     elif message.text in ("✕ Отмена", "Отмена"):
         del editing_users[user_id]
-        await message.answer("❌ Редактирование отменено.")
+        await message.answer("❌ Отменено.")
 
+
+# ============================================================
+# УТИЛИТЫ
+# ============================================================
 
 async def _is_admin(user_id: int, db) -> bool:
     return await db.is_admin(user_id)
