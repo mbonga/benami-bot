@@ -25,16 +25,18 @@ A, B = -1000000000111, -1000000000222
 OWNER, GUEST, TARGET, DM, BOT = 11111, 22222, 33333, 44444, 55555
 RULE_A, RULE_B = 'В саду берегите ирисы.', 'В библиотеке берегите атласы.'
 NOW = 1760000000
+NAMES = {OWNER: 'Алексей', GUEST: 'Анна', TARGET: 'Пётр', DM: 'Мария', BOT: 'Бен-Ами'}
 
 
 def user(uid):
-    return types.User(id=uid, first_name=f'Гость {uid}', username=f'user{uid}', is_bot=uid == BOT)
+    return types.User(id=uid, first_name=NAMES.get(uid, f'Участник {uid}'), username=f'user{uid}',
+                      is_bot=uid == BOT)
 
 
 def chat(cid):
     if cid < 0:
         return types.Chat(id=cid, type='supergroup', title=f'Группа {cid}')
-    return types.Chat(id=cid, type='private', first_name='Гость')
+    return types.Chat(id=cid, type='private', first_name='Личный чат')
 
 
 class LocalSession(BaseSession):
@@ -348,6 +350,29 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((A, msg2.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
         logs = await self.db.get_moderation_logs(A)
         self.assertEqual([row['action'] for row in logs[:2]], ['LINK_BLOCK', 'LINK_BLOCK'])
+
+    async def test_moderation_notice_uses_clickable_user_name(self):
+        self.config['moderation'] = {'links': {'allow': False}}
+        msg = self.message('Ссылка: https://example.com', A, GUEST)
+        await self.feed(message=msg)
+        notice = next(m.text for m in self.api.sent
+                      if m.chat.id == A and 'я убрал твою ссылку' in (m.text or ''))
+        self.assertIn('<a href="tg://user?id=22222">Анна</a>', notice)
+        self.assertNotIn('Гость', notice)
+        sent = next(m for m in reversed(self.api.methods('sendMessage')) if m.text == notice)
+        self.assertEqual(sent.parse_mode, 'HTML')
+
+    async def test_warn_notice_links_name_and_escapes_reason_for_html(self):
+        await self.db.set_admins([(OWNER, 'owner')], A)
+        reason = '<b>шум</b> & "гам"'
+        reply = self.message('Сообщение', A, TARGET)
+        text = await self.say('/warn ' + reason, A, OWNER, reply)
+        self.assertIn('<a href="tg://user?id=33333">Пётр</a>', text)
+        self.assertIn('&lt;b&gt;шум&lt;/b&gt; &amp; "гам"', text)
+        sent = next(m for m in reversed(self.api.methods('sendMessage')) if m.text == text)
+        self.assertEqual(sent.parse_mode, 'HTML')
+        log, = await self.db.get_moderation_logs(A)
+        self.assertEqual(log['reason'], reason)
 
     def forwarded_message(self, cid=A, uid=GUEST, channel_id=-100555, title='Канал',
                           username='chan'):

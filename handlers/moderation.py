@@ -5,6 +5,7 @@ import re
 import time
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, F, Router, types
@@ -28,12 +29,35 @@ def _managed(message: types.Message, config: dict) -> bool:
 
 
 def _name(user: types.User) -> str:
-    return f"@{user.username}" if user.username else user.first_name
+    """Кликабельное имя участника для HTML-сообщений Telegram."""
+    parts = (getattr(user, "first_name", None), getattr(user, "last_name", None))
+    display = " ".join(part.strip() for part in parts if part and part.strip())
+    if not display:
+        display = getattr(user, "username", None) or "участник"
+    return f'<a href="tg://user?id={user.id}">{escape(display, quote=False)}</a>'
 
 
-def _with_reason(text: str, reason: str) -> str:
-    text = f"{text}\nПричина: {reason}" if reason else text
-    return text if len(text) <= 4096 else text[:4095] + "…"
+def _with_reason(text: str, reason: str, *, html: bool = False) -> str:
+    limit = 4096
+    if not reason:
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+    if not html:
+        full = f"{text}\nПричина: {reason}"
+        return full if len(full) <= limit else full[:limit - 1] + "…"
+    prefix = f"{text}\nПричина: "
+    budget = limit - len(prefix)
+    safe_reason = escape(reason, quote=False)
+    if len(safe_reason) > budget:
+        # Обрезаем исходную причину до экранирования, чтобы не разорвать HTML-сущность.
+        low, high = 0, len(reason)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(escape(reason[:mid], quote=False)) + 1 <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        safe_reason = escape(reason[:low], quote=False) + "…"
+    return prefix + safe_reason
 
 
 async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db, config):
@@ -105,8 +129,11 @@ async def cmd_warn(message: types.Message, command: CommandObject, bot: Bot, db,
     user, reason = target
     if not reason:
         return await message.answer("Мне нужна причина. В ответе гостю напиши /warn причина, а без ответа — /warn ID причина.", parse_mode=None)
-    text = _with_reason(f"⚠️ {_name(user)}, это предупреждение. У моих ворот так не поступают.", reason)
-    await message.answer(text, parse_mode=None)
+    text = _with_reason(
+        f"⚠️ {_name(user)}, это предупреждение. У моих ворот так не поступают.",
+        reason, html=True,
+    )
+    await message.answer(text, parse_mode="HTML")
     await _log(message, db, user, "WARN", reason)
     try:
         notice = f"⚠️ Говорит Бен-Ами. Я оставил тебе предупреждение в группе «{message.chat.title}»."
@@ -158,7 +185,7 @@ async def cmd_mute(message: types.Message, command: CommandObject, bot: Bot, db,
     await _log(message, db, user, "MUTE", reason)
     term = f"до {until:%d.%m.%Y %H:%M} МСК" if until else "до снятия ограничения"
     notice = f"🔇 {_name(user)}, побудь слушателем во дворе. Писать в группе нельзя {term}."
-    await message.answer(_with_reason(notice, reason), parse_mode=None)
+    await message.answer(_with_reason(notice, reason, html=True), parse_mode="HTML")
 
 
 @router.message(Command("ban"))
@@ -177,7 +204,7 @@ async def cmd_ban(message: types.Message, command: CommandObject, bot: Bot, db, 
         text = f"🚪 {_name(user)}, я закрыл ворота. Вход в эту группу для тебя запрещён."
     else:
         text = f"🚪 {_name(user)}, я проводил тебя за ворота этой группы."
-    await message.answer(_with_reason(text, reason), parse_mode=None)
+    await message.answer(_with_reason(text, reason, html=True), parse_mode="HTML")
 
 
 @router.message(Command("kick"))
@@ -198,7 +225,7 @@ async def cmd_kick(message: types.Message, command: CommandObject, bot: Bot, db,
         logger.warning("Не удалось исключить участника %s из чата %s", user.id, message.chat.id, exc_info=True)
         return await message.answer("Я не смог исключить гостя. Проверь моё право исключать участников.", parse_mode=None)
     await _log(message, db, user, "KICK", reason)
-    await message.answer(_with_reason(f"{_name(user)}, я проводил тебя за ворота. Ты можешь вернуться в группу.", reason), parse_mode=None)
+    await message.answer(_with_reason(f"{_name(user)}, я проводил тебя за ворота. Ты можешь вернуться в группу.", reason, html=True), parse_mode="HTML")
 
 
 @router.message(Command("rules"))
@@ -322,7 +349,7 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
         return
     await _log(message, db, message.from_user, action, reason, automatic=True)
     # answer() сохраняет тему форума, но не ссылается ответом на удалённое сообщение.
-    await message.answer(f"{_name(message.from_user)}, {notice}", parse_mode=None)
+    await message.answer(f"{_name(message.from_user)}, {notice}", parse_mode="HTML")
 
 
 @router.message(F.chat.type.in_(GROUP_TYPES),
