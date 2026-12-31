@@ -295,12 +295,20 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
         burst = frequent = False
     repost_reason = await repost_block_reason(db, message.chat.id, message)
     if repost_reason:
-        action, reason, notice = "REPOST_BLOCK", repost_reason, f"я убрал репост: {repost_reason}."
+        action, reason, notice = (
+            "REPOST_BLOCK", repost_reason,
+            f"я убрал репост: {repost_reason}. Так нельзя. "
+            "Если очень хочется — принеси скриншот.",
+        )
     elif burst:
         action, reason, notice = "SPAM", "Превышен лимит за окно", "я убрал твоё сообщение. Не спеши, дай другим высказаться."
     elif (settings.get("links", {}).get("allow") is False
           and await _has_disallowed_links(db, message.chat.id, text, entities)):
-        action, reason, notice = "LINK_BLOCK", "Запрещённая ссылка", "я убрал твою ссылку. Здесь ссылки не разрешены."
+        action, reason, notice = (
+            "LINK_BLOCK", "Запрещённая ссылка",
+            "я убрал твою ссылку. Здесь ссылки нельзя. "
+            "Если очень хочется — принеси скриншот.",
+        )
     elif _has_profanity(text, settings.get("profanity", {})):
         action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
     elif frequent:

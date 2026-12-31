@@ -337,7 +337,9 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((A, msg.message_id), deleted)
         log, = await self.db.get_moderation_logs(A)
         self.assertEqual(log['action'], 'LINK_BLOCK')
-        self.assertTrue(any(m.chat.id == A and 'я убрал твою ссылку' in (m.text or '') for m in self.api.sent))
+        notice = next(m.text for m in self.api.sent if m.chat.id == A and 'я убрал твою ссылку' in (m.text or ''))
+        self.assertIn('нельзя', notice)
+        self.assertIn('скриншот', notice)
 
         entity = types.MessageEntity(type='text_link', offset=0, length=4, url='https://example.com')
         msg2 = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=user(GUEST),
@@ -378,8 +380,9 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((A, blocked.message_id), deleted)
         log, = await self.db.get_moderation_logs(A)
         self.assertEqual(log['action'], 'REPOST_BLOCK')
-        self.assertTrue(any(m.chat.id == A and 'я убрал репост' in (m.text or '')
-                            for m in self.api.sent))
+        notice = next(m.text for m in self.api.sent if m.chat.id == A and 'я убрал репост' in (m.text or ''))
+        self.assertIn('нельзя', notice)
+        self.assertIn('скриншот', notice)
 
         reply = await self.say('/settings reposts on', A, OWNER)
         self.assertIn('разрешены', reply)
