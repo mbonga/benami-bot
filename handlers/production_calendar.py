@@ -1,7 +1,7 @@
 """Производственный календарь РФ и тексты приветствий для расписания."""
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from .production_calendar_data import NONWORKING_DAYS
 
@@ -67,3 +67,38 @@ def morning_message(day: date) -> str:
     if greeting:
         text += f" {greeting}"
     return text
+
+
+def orthodox_easter(year: int) -> date:
+    """Дата православной Пасхи (юлианский расчёт; для 1900–2099 + 13 дней)."""
+    a = year % 4
+    b = year % 7
+    c = year % 19
+    d = (19 * c + 15) % 30
+    e = (2 * a + 4 * b - d + 34) % 7
+    month = (d + e + 114) // 31
+    day = (d + e + 114) % 31 + 1
+    return date(year, month, day) + timedelta(days=13)
+
+
+NEW_YEAR_SONG = "1 - С первого по тринадцатое.mp3"
+
+
+def special_night_message(day: date) -> str | None:
+    """Поздравление для ночи, когда чат не закрывается (иначе None)."""
+    if (day.month, day.day) == (1, 7):
+        return ("✨ С Рождеством Христовым, жители Багдада! В эту ночь ворота дворца царя Соломона "
+                "не запираются — стража празднует вместе с вами.")
+    if day.month == 1 and 1 <= day.day <= 13:
+        return ("🎄 С Новым годом, жители Багдада! В эту ночь ворота дворца царя Соломона "
+                "не запираются — стража празднует вместе с вами.")
+    if day == orthodox_easter(day.year):
+        return ("🕊 Христос воскрес! Со светлой Пасхой, жители Багдада! В эту ночь ворота дворца "
+                "царя Соломона не запираются — стража празднует вместе с вами.")
+    return None
+
+
+def special_music_filename(day: date) -> str | None:
+    if day.month == 1 and day.day in (1, 13):
+        return NEW_YEAR_SONG
+    return None

@@ -27,6 +27,7 @@ class FakeBot:
         )
         self.permission_calls = []
         self.audio_calls = []
+        self.audio_titles = []
         self.text_messages = []
 
     async def get_chat(self, chat_id):
@@ -39,6 +40,7 @@ class FakeBot:
 
     async def send_audio(self, chat_id, **kwargs):
         self.audio_calls.append((chat_id, kwargs))
+        self.audio_titles.append(kwargs.get('title'))
         return None
 
     async def send_message(self, chat_id, text, **kwargs):
@@ -53,11 +55,15 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.temp.name)
         self.night = root / 'night'
         self.morning = root / 'morning'
+        self.special = root / 'special'
         self.night.mkdir()
         self.morning.mkdir()
+        self.special.mkdir()
         for name in ('a.mp3', 'b.mp3', 'c.mp3'):
             (self.night / name).write_bytes(b'x')
         (self.morning / 'm.mp3').write_bytes(b'x')
+        (self.special / '1 - С первого по тринадцатое.mp3').write_bytes(b'x')
+        (self.special / 'special-other.mp3').write_bytes(b'x')
         self.db = Database(str(root / 'test.sqlite'))
         await self.db.initialize()
         self.addAsyncCleanup(self.db.close)
@@ -115,7 +121,8 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
             'chats': [A],
             'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                          'unlock_time': '07:00', 'night_music_dir': str(self.night),
-                         'morning_music_dir': str(self.morning), 'repeat_days': 7},
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
         }
         settings = load_schedule_settings(config)
         now = datetime(2026, 12, 31, 0, 0, 5, tzinfo=MSK)
@@ -133,6 +140,53 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2026, 12, 31, 7, 1, tzinfo=MSK))
         self.assertEqual(len(self.bot.audio_calls), 2)
+
+    async def test_new_year_night_not_locked_and_uses_specific_song(self):
+        config = {
+            'chats': [A],
+            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 1, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertIsNone(await self.db.get_chat_lock(A))
+        self.assertIn('С Новым годом', self.bot.text_messages[-1][1])
+        self.assertEqual(self.bot.audio_titles[-1], '1 - С первого по тринадцатое')
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 1, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertEqual(len(self.bot.audio_titles), 1)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 13, 0, 0, 5, tzinfo=MSK))
+        self.assertIn('С Новым годом', self.bot.text_messages[-1][1])
+        self.assertEqual(self.bot.audio_titles[-1], '1 - С первого по тринадцатое')
+
+    async def test_christmas_and_easter_nights_are_special_without_lock(self):
+        config = {
+            'chats': [A],
+            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 7, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertIn('С Рождеством Христовым', self.bot.text_messages[-1][1])
+        self.assertIn(self.bot.audio_titles[-1],
+                      {'1 - С первого по тринадцатое', 'special-other'})
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 5, 2, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertIsNone(await self.db.get_chat_lock(A))
+        self.assertIn('Со светлой Пасхой', self.bot.text_messages[-1][1])
+        self.assertIn(self.bot.audio_titles[-1],
+                      {'1 - С первого по тринадцатое', 'special-other'})
 
 
 if __name__ == '__main__':

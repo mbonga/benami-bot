@@ -22,6 +22,7 @@ schedule:
   unlock_time: "07:00"        # время открытия, HH:MM
   night_music_dir: "night"    # относительно каталога конфига; можно абсолютный путь
   morning_music_dir: "morning"
+  special_music_dir: "special"  # музыка для праздничных ночей
   repeat_days: 7              # не повторять трек в течение N дней
 
 # CAS (Combot Anti-Spam) — внешний чёрный список

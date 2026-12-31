@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import random
-from datetime import datetime, timedelta, time
+from datetime import date, datetime, timedelta, time
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -12,7 +12,9 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot, types
 from aiogram.exceptions import TelegramAPIError
 
-from .production_calendar import NIGHT_MESSAGE, morning_message
+from .production_calendar import (
+    NIGHT_MESSAGE, morning_message, special_music_filename, special_night_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,7 @@ def load_schedule_settings(config: dict) -> dict:
         "unlock_time": unlock_time,
         "night_music_dir": _resolve_dir(config, section.get("night_music_dir", "night")),
         "morning_music_dir": _resolve_dir(config, section.get("morning_music_dir", "morning")),
+        "special_music_dir": _resolve_dir(config, section.get("special_music_dir", "special")),
         "repeat_days": repeat_days,
     }
 
@@ -123,6 +126,21 @@ async def _send_random_music(bot: Bot, db, chat_id: int, kind: str, directory: P
     return choice.name
 
 
+async def _send_specific_music(bot: Bot, db, chat_id: int, kind: str, directory: Path,
+                               filename: str, repeat_days: int) -> Optional[str]:
+    path = directory / filename
+    if not path.is_file():
+        logger.warning("Файл %s не найден в %s; беру случайный трек", filename, directory)
+        return await _send_random_music(bot, db, chat_id, kind, directory, repeat_days)
+    try:
+        await bot.send_audio(chat_id, audio=types.FSInputFile(str(path)), title=path.stem)
+    except TelegramAPIError:
+        logger.warning("Не удалось отправить аудио %s в чат %s", path.name, chat_id, exc_info=True)
+        return None
+    await db.remember_music(chat_id, kind, path.name)
+    return path.name
+
+
 async def _send_text(bot: Bot, chat_id: int, text: str):
     try:
         await bot.send_message(chat_id, text)
@@ -148,12 +166,10 @@ async def lock_group(bot: Bot, db, chat_id: int, *, night_dir: Path,
     return await _send_random_music(bot, db, chat_id, "night", night_dir, repeat_days)
 
 
-async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
-                       repeat_days: int = 7, now: Optional[datetime] = None) -> Optional[str]:
-    """Открыть группу, восстановив сохранённые права; вернуть имя трека."""
+async def _restore_permissions(bot: Bot, db, chat_id: int) -> bool:
     state = await db.get_chat_lock(chat_id)
     if not state or not state.get("locked"):
-        return None
+        return False
     saved = None
     if state.get("saved_permissions"):
         try:
@@ -165,9 +181,31 @@ async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
     permissions = saved if saved else dict(DEFAULT_OPEN_PERMISSIONS)
     await bot.set_chat_permissions(chat_id, types.ChatPermissions(**permissions))
     await db.set_chat_lock(chat_id, False, None)
+    return True
+
+
+async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
+                       repeat_days: int = 7, now: Optional[datetime] = None) -> Optional[str]:
+    """Открыть группу, восстановив сохранённые права; вернуть имя трека."""
+    if not await _restore_permissions(bot, db, chat_id):
+        return None
     day = now.date() if now is not None else datetime.now(ZoneInfo(DEFAULT_TZ)).date()
     await _send_text(bot, chat_id, morning_message(day))
     return await _send_random_music(bot, db, chat_id, "morning", morning_dir, repeat_days)
+
+
+async def special_night_group(bot: Bot, db, chat_id: int, *, day: date, special_dir: Path,
+                              repeat_days: int = 7) -> Optional[str]:
+    """Праздничная ночь: не закрывать чат, поздравить и включить музыку из special."""
+    await _restore_permissions(bot, db, chat_id)
+    greeting = special_night_message(day)
+    if greeting:
+        await _send_text(bot, chat_id, greeting)
+    filename = special_music_filename(day)
+    if filename:
+        return await _send_specific_music(bot, db, chat_id, "special", special_dir,
+                                          filename, repeat_days)
+    return await _send_random_music(bot, db, chat_id, "special", special_dir, repeat_days)
 
 
 def _latest_boundary(now: datetime, settings: dict):
@@ -179,6 +217,13 @@ def _latest_boundary(now: datetime, settings: dict):
             if moment <= now:
                 events.append((moment, action))
     return max(events) if events else None
+
+
+def _night_date_for_lock(moment: datetime, settings: dict) -> date:
+    """Дата утра, к которому относится ночная блокировка (для «в ночь на …»)."""
+    if settings["lock_time"] < settings["unlock_time"]:
+        return moment.date()
+    return (moment + timedelta(days=1)).date()
 
 
 async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict] = None,
@@ -197,8 +242,14 @@ async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict]
             if await db.schedule_event_done(chat_id, action, day):
                 continue
             if action == "lock":
-                await lock_group(bot, db, chat_id, night_dir=settings["night_music_dir"],
-                                 repeat_days=settings["repeat_days"])
+                night_day = _night_date_for_lock(moment, settings)
+                if special_night_message(night_day) is not None:
+                    await special_night_group(bot, db, chat_id, day=night_day,
+                                              special_dir=settings["special_music_dir"],
+                                              repeat_days=settings["repeat_days"])
+                else:
+                    await lock_group(bot, db, chat_id, night_dir=settings["night_music_dir"],
+                                     repeat_days=settings["repeat_days"])
             else:
                 await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
                                    repeat_days=settings["repeat_days"], now=now)

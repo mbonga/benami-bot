@@ -3,7 +3,10 @@
 import unittest
 from datetime import date
 
-from handlers.production_calendar import holiday_greeting, is_working_day, morning_message
+from handlers.production_calendar import (
+    NEW_YEAR_SONG, holiday_greeting, is_working_day, morning_message, orthodox_easter,
+    special_music_filename, special_night_message,
+)
 
 
 class ProductionCalendarTests(unittest.TestCase):
@@ -41,6 +44,23 @@ class ProductionCalendarTests(unittest.TestCase):
         day_off = morning_message(date(2026, 12, 31))
         self.assertIn('31 декабря 2026 года, четверг', day_off)
         self.assertIn('выходной', day_off)
+
+    def test_orthodox_easter_dates(self):
+        self.assertEqual(orthodox_easter(2024), date(2024, 5, 5))
+        self.assertEqual(orthodox_easter(2025), date(2025, 4, 20))
+        self.assertEqual(orthodox_easter(2026), date(2026, 4, 12))
+        self.assertEqual(orthodox_easter(2027), date(2027, 5, 2))
+
+    def test_special_nights_and_song(self):
+        self.assertIn('С Новым годом', special_night_message(date(2027, 1, 1)))
+        self.assertIn('С Рождеством Христовым', special_night_message(date(2027, 1, 7)))
+        self.assertIn('С Новым годом', special_night_message(date(2027, 1, 13)))
+        self.assertIsNone(special_night_message(date(2027, 1, 14)))
+        self.assertIn('Со светлой Пасхой', special_night_message(date(2027, 5, 2)))
+        self.assertIsNone(special_night_message(date(2027, 5, 3)))
+        self.assertEqual(special_music_filename(date(2027, 1, 1)), NEW_YEAR_SONG)
+        self.assertEqual(special_music_filename(date(2027, 1, 13)), NEW_YEAR_SONG)
+        self.assertIsNone(special_music_filename(date(2027, 1, 2)))
 
 
 if __name__ == '__main__':
