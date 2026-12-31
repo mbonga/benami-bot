@@ -14,6 +14,7 @@ from .access import is_guard
 from .cleanup import delete_later
 from .group_schedule import load_schedule_settings, lock_group, unlock_group
 from .link_domains import normalize_domain
+from .reposts import format_source, resolve_repost_source
 from .targets import resolve_username
 
 router = Router()
@@ -388,6 +389,84 @@ async def cmd_linkdomains(message: types.Message, bot: Bot, db, config):
                  "\n".join(f"• {domain}" for domain in domains))
 
 
+@router.message(Command("settings"))
+async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config, owner=True):
+        return
+    chat_id = message.chat.id
+    raw = (command.args or "").strip()
+    parts = raw.split(maxsplit=1)
+    sub = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    allowed = await db.get_reposts_allowed(chat_id)
+    white = await db.get_repost_sources(chat_id, "white")
+    black = await db.get_repost_sources(chat_id, "black")
+    if not sub:
+        return await _say(
+            message,
+            f"⚙️ Настройки репостов этой группы\n\n"
+            f"Репосты: {'✅ разрешены' if allowed else '⛔ запрещены'}\n"
+            f"Белый список: {len(white)}\nЧёрный список: {len(black)}\n\n"
+            "Команды владельца:\n"
+            "/settings reposts on|off — разрешить/запретить репосты\n"
+            "/settings allow @user|@channel|ID — добавить в белый список\n"
+            "/settings block @user|@channel|ID — добавить в чёрный список\n"
+            "/settings unallow @user|@channel|ID — убрать из белого списка\n"
+            "/settings unblock @user|@channel|ID — убрать из чёрного списка\n"
+            "/settings white — белый список\n"
+            "/settings black — чёрный список\n\n"
+            "Вместо @username или ID можно ответить командой на пересланное сообщение источника. "
+            "Белый список разрешает источник даже при запрете репостов, чёрный — запрещает даже при разрешении."
+        )
+    if sub in {"reposts", "repost"}:
+        if rest.lower() in {"on", "вкл", "включить", "да", "1"}:
+            await db.set_reposts_allowed(chat_id, True)
+            return await _say(message, "✅ Репосты в этой группе разрешены (чёрный список продолжает действовать).")
+        if rest.lower() in {"off", "выкл", "выключить", "нет", "0"}:
+            await db.set_reposts_allowed(chat_id, False)
+            return await _say(message, "⛔ Репосты в этой группе запрещены (белый список продолжает действовать).")
+        return await _say(message, "Использование: /settings reposts on|off")
+    if sub in {"white", "black"}:
+        rows = white if sub == "white" else black
+        title = "Белый список репостов" if sub == "white" else "Чёрный список репостов"
+        if not rows:
+            return await _say(message, f"{title}: пуст.")
+        text = title + ":\n" + "\n".join("• " + format_source(src) for src in rows)
+        return await _say(message, text[:4096])
+    if sub in {"allow", "block", "unallow", "unblock"}:
+        raw_ref = rest.split()[0] if rest else None
+        source, error = await resolve_repost_source(bot, db, chat_id, raw_ref, message.reply_to_message)
+        if error or not source or source.get("source_id") is None:
+            return await _say(message, error or "Не удалось определить источник.")
+        source_id = source["source_id"]
+        current = await db.get_repost_list_type(chat_id, source_id)
+        label = format_source(source)
+        if sub == "allow":
+            if current == "white":
+                return await _say(message, f"{label} уже в белом списке репостов.")
+            await db.set_repost_source(chat_id, source_id, source["source_type"], source.get("title"),
+                                       source.get("username"), "white", message.from_user.id)
+            moved = " Перенёс из чёрного списка." if current == "black" else ""
+            return await _say(message, f"✅ {label} добавлен в белый список репостов.{moved}")
+        if sub == "block":
+            if current == "black":
+                return await _say(message, f"{label} уже в чёрном списке репостов.")
+            await db.set_repost_source(chat_id, source_id, source["source_type"], source.get("title"),
+                                       source.get("username"), "black", message.from_user.id)
+            moved = " Перенёс из белого списка." if current == "white" else ""
+            return await _say(message, f"⛔ {label} добавлен в чёрный список репостов.{moved}")
+        if sub == "unallow":
+            if current != "white":
+                return await _say(message, f"{label} нет в белом списке репостов.")
+            await db.remove_repost_source(chat_id, source_id)
+            return await _say(message, f"✅ {label} убран из белого списка репостов.")
+        if current != "black":
+            return await _say(message, f"{label} нет в чёрном списке репостов.")
+        await db.remove_repost_source(chat_id, source_id)
+        return await _say(message, f"✅ {label} убран из чёрного списка репостов.")
+    return await _say(message, "Неизвестная подкоманда. Напиши /settings без аргументов, чтобы увидеть справку.")
+
+
 LOG_SECTIONS = {"join": "Заявки", "moderation": "Решения стражи", "mute": "Ограничения переписки"}
 ACTIONS = {
     "WARN": "предупреждение", "MUTE": "ограничение переписки", "BAN": "блокировка",
@@ -395,6 +474,7 @@ ACTIONS = {
     "APPROVED": "вход разрешён", "REJECTED": "заявка отклонена", "PENDING": "заявка на проверке",
     "REJECTED_AND_BANNED": "заявка отклонена с удалением", "LINK_BLOCK": "ссылка скрыта",
     "PROFANITY": "брань", "SPAM": "повтор сообщений", "FREQUENCY": "слишком частые сообщения",
+    "REPOST_BLOCK": "репост удалён",
 }
 
 
@@ -452,6 +532,7 @@ HELP_TEXT = (
     "/allowlink example.com — разрешить ссылки на домен и все его поддомены\n"
     "/unallowlink example.com — убрать домен из белого списка ссылок\n"
     "/linkdomains — показать разрешённые домены\n"
+    "/settings — настройки репостов и списки источников (владелец)\n"
     "/editrules — изменить правила этой группы"
 )
 

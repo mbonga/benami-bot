@@ -14,6 +14,7 @@ from aiogram.filters import Command, CommandObject
 from .access import is_guard
 from .cleanup import delete_later
 from .link_domains import clean_url, extract_urls, host_allowed, url_host
+from .reposts import repost_block_reason
 from .targets import resolve_username
 
 router = Router()
@@ -276,8 +277,7 @@ async def unpin_channel_post(message: types.Message, bot: Bot, config):
                      message.message_id, message.chat.id, exc_info=True)
 
 
-@router.message(F.chat.type.in_(GROUP_TYPES), F.text | F.caption)
-async def message_moderation(message: types.Message, bot: Bot, db, config):
+async def _moderate_message(message: types.Message, bot: Bot, db, config):
     if not _managed(message, config) or message.sender_chat or not message.from_user or message.from_user.is_bot:
         return
     text = message.text or message.caption or ""
@@ -288,9 +288,15 @@ async def message_moderation(message: types.Message, bot: Bot, db, config):
     key = (message.chat.id, message.from_user.id)
     now = time.monotonic()
     # Каждый текст учитывается ровно один раз в каждом включённом окне.
-    burst = _spam.exceeded(key, now, spam.get("time_window", 0), spam.get("max_messages", 0))
-    frequent = _frequency.exceeded(key, now, 60, per_minute)
-    if burst:
+    if text:
+        burst = _spam.exceeded(key, now, spam.get("time_window", 0), spam.get("max_messages", 0))
+        frequent = _frequency.exceeded(key, now, 60, per_minute)
+    else:
+        burst = frequent = False
+    repost_reason = await repost_block_reason(db, message.chat.id, message)
+    if repost_reason:
+        action, reason, notice = "REPOST_BLOCK", repost_reason, f"я убрал репост: {repost_reason}."
+    elif burst:
         action, reason, notice = "SPAM", "Превышен лимит за окно", "я убрал твоё сообщение. Не спеши, дай другим высказаться."
     elif (settings.get("links", {}).get("allow") is False
           and await _has_disallowed_links(db, message.chat.id, text, entities)):
@@ -309,3 +315,14 @@ async def message_moderation(message: types.Message, bot: Bot, db, config):
     await _log(message, db, message.from_user, action, reason, automatic=True)
     # answer() сохраняет тему форума, но не ссылается ответом на удалённое сообщение.
     await message.answer(f"{_name(message.from_user)}, {notice}", parse_mode=None)
+
+
+@router.message(F.chat.type.in_(GROUP_TYPES),
+                F.forward_origin | F.forward_from | F.forward_from_chat | F.forward_sender_name)
+async def forwarded_message_moderation(message: types.Message, bot: Bot, db, config):
+    await _moderate_message(message, bot, db, config)
+
+
+@router.message(F.chat.type.in_(GROUP_TYPES), F.text | F.caption)
+async def message_moderation(message: types.Message, bot: Bot, db, config):
+    await _moderate_message(message, bot, db, config)

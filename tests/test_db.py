@@ -318,3 +318,40 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.db.remove_allowed_domain(A, 'example.com'))
         self.assertEqual(await self.db.get_allowed_domains(A), [])
         self.assertEqual(await self.db.get_allowed_domains(B), ['other.org'])
+
+    async def test_v5_database_migrates_repost_tables(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v5.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 5')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                self.assertTrue(await db.get_reposts_allowed(A))
+                await db.set_reposts_allowed(A, False)
+                self.assertFalse(await db.get_reposts_allowed(A))
+                await db.set_repost_source(A, -100123, 'channel', 'Chan', 'chan', 'white', 7)
+                self.assertEqual(await db.get_repost_list_type(A, -100123), 'white')
+            finally:
+                await db.close()
+
+    async def test_repost_settings_are_per_chat_and_sources_move_between_lists(self):
+        self.assertTrue(await self.db.get_reposts_allowed(A))
+        self.assertTrue(await self.db.get_reposts_allowed(B))
+        await self.db.set_reposts_allowed(A, False)
+        self.assertFalse(await self.db.get_reposts_allowed(A))
+        self.assertTrue(await self.db.get_reposts_allowed(B))
+        await self.db.set_repost_source(A, -100999, 'channel', 'Канал', 'MyChan', 'black', USER)
+        self.assertEqual(await self.db.get_repost_list_type(A, -100999), 'black')
+        self.assertIsNone(await self.db.get_repost_list_type(B, -100999))
+        found = await self.db.find_repost_source_by_username(A, '@mychan')
+        self.assertEqual(found['source_id'], -100999)
+        await self.db.set_repost_source(A, -100999, 'channel', 'Канал', 'MyChan', 'white', USER)
+        self.assertEqual(await self.db.get_repost_list_type(A, -100999), 'white')
+        self.assertEqual(await self.db.get_repost_sources(A, 'black'), [])
+        self.assertEqual([row['source_id'] for row in await self.db.get_repost_sources(A, 'white')], [-100999])
+        self.assertTrue(await self.db.remove_repost_source(A, -100999))
+        self.assertFalse(await self.db.remove_repost_source(A, -100999))

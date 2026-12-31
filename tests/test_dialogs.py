@@ -45,6 +45,7 @@ class LocalSession(BaseSession):
         self.calls = []
         self.sent = []
         self.unexpected = []
+        self.usernames = {}
         self.permissions = types.ChatPermissions(
             can_send_messages=True, can_send_audios=True, can_send_documents=True,
             can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
@@ -71,6 +72,8 @@ class LocalSession(BaseSession):
             if isinstance(method.chat_id, int):
                 return SimpleNamespace(id=method.chat_id, type='supergroup', title='Группа',
                                        permissions=self.permissions)
+            if method.chat_id in self.usernames:
+                return self.usernames[method.chat_id]
             raise TelegramBadRequest(method=method, message='Bad Request: chat not found')
         if name == 'getChatAdministrators':
             return [member for (cid, _), member in self.staff.items() if cid == method.chat_id]
@@ -343,6 +346,121 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((A, msg2.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
         logs = await self.db.get_moderation_logs(A)
         self.assertEqual([row['action'] for row in logs[:2]], ['LINK_BLOCK', 'LINK_BLOCK'])
+
+    def forwarded_message(self, cid=A, uid=GUEST, channel_id=-100555, title='Канал',
+                          username='chan'):
+        origin = types.MessageOriginChannel(
+            type='channel', date=NOW,
+            chat=types.Chat(id=channel_id, type='channel', title=title, username=username),
+            message_id=5,
+        )
+        return types.Message(message_id=next(self.seq), date=NOW, chat=chat(cid),
+                             from_user=user(uid), text='Пересланное сообщение',
+                             forward_origin=origin)
+
+    async def test_reposts_are_allowed_by_default_and_owner_can_toggle_them(self):
+        default_repost = self.forwarded_message()
+        await self.feed(message=default_repost)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, default_repost.message_id), deleted)
+
+        denied = await self.say('/settings reposts off', A, GUEST)
+        self.assertIn('владельц', denied.lower())
+        self.assertTrue(await self.db.get_reposts_allowed(A))
+
+        reply = await self.say('/settings reposts off', A, OWNER)
+        self.assertIn('запрещены', reply)
+        self.assertFalse(await self.db.get_reposts_allowed(A))
+
+        blocked = self.forwarded_message()
+        await self.feed(message=blocked)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, blocked.message_id), deleted)
+        log, = await self.db.get_moderation_logs(A)
+        self.assertEqual(log['action'], 'REPOST_BLOCK')
+        self.assertTrue(any(m.chat.id == A and 'я убрал репост' in (m.text or '')
+                            for m in self.api.sent))
+
+        reply = await self.say('/settings reposts on', A, OWNER)
+        self.assertIn('разрешены', reply)
+        self.assertTrue(await self.db.get_reposts_allowed(A))
+        allowed = self.forwarded_message()
+        await self.feed(message=allowed)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, allowed.message_id), deleted)
+
+    async def test_repost_whitelist_and_blacklist_override_global_setting(self):
+        self.api.usernames['@chan'] = SimpleNamespace(
+            id=-100555, type='channel', title='Канал', username='chan')
+
+        await self.say('/settings reposts off', A, OWNER)
+        reply = await self.say('/settings allow @chan', A, OWNER)
+        self.assertIn('-100555', reply)
+        self.assertEqual(await self.db.get_repost_list_type(A, -100555), 'white')
+
+        whitelisted = self.forwarded_message()
+        await self.feed(message=whitelisted)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, whitelisted.message_id), deleted)
+
+        reply = await self.say('/settings block @chan', A, OWNER)
+        self.assertIn('Перенёс из белого списка', reply)
+        self.assertEqual(await self.db.get_repost_list_type(A, -100555), 'black')
+        await self.say('/settings reposts on', A, OWNER)
+
+        blacklisted = self.forwarded_message()
+        await self.feed(message=blacklisted)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, blacklisted.message_id), deleted)
+        logs = await self.db.get_moderation_logs(A)
+        self.assertEqual(logs[0]['action'], 'REPOST_BLOCK')
+
+        white_list = await self.say('/settings white', A, OWNER)
+        self.assertIn('пуст', white_list)
+        black_list = await self.say('/settings black', A, OWNER)
+        self.assertIn('@chan', black_list)
+        self.assertIn('-100555', black_list)
+
+        reply = await self.say('/settings unblock @chan', A, OWNER)
+        self.assertIn('убран из чёрного', reply)
+        after_unblock = self.forwarded_message()
+        await self.feed(message=after_unblock)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, after_unblock.message_id), deleted)
+
+    async def test_repost_source_can_be_added_from_replied_forward(self):
+        replied = self.forwarded_message(channel_id=-100777, title='Другой канал', username='other')
+        command = self.message('/settings block', A, OWNER, reply=replied)
+        await self.feed(message=command)
+        self.assertEqual(await self.db.get_repost_list_type(A, -100777), 'black')
+        reply_text = '\n'.join(m.text for m in self.api.sent if m.chat.id == A and m.from_user.id == BOT)
+        self.assertIn('Другой канал', reply_text)
+
+        blocked = self.forwarded_message(channel_id=-100777, title='Другой канал', username='other')
+        await self.feed(message=blocked)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, blocked.message_id), deleted)
+
+    async def test_repost_settings_and_lists_are_isolated_between_chats(self):
+        await self.say('/settings reposts off', A, OWNER)
+        await self.db.set_repost_source(A, -100555, 'channel', 'Канал', 'chan', 'black', OWNER)
+        self.assertTrue(await self.db.get_reposts_allowed(B))
+        self.assertIsNone(await self.db.get_repost_list_type(B, -100555))
+
+        blocked_a = self.forwarded_message(cid=A)
+        allowed_b = self.forwarded_message(cid=B)
+        await self.feed(message=blocked_a)
+        await self.feed(message=allowed_b)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, blocked_a.message_id), deleted)
+        self.assertNotIn((B, allowed_b.message_id), deleted)
+
+        state_a = await self.say('/settings', A, OWNER)
+        state_b = await self.say('/settings', B, OWNER)
+        self.assertIn('запрещены', state_a)
+        self.assertIn('разрешены', state_b)
+        self.assertIn('Чёрный список: 1', state_a)
+        self.assertIn('Чёрный список: 0', state_b)
 
     async def test_owner_can_whitelist_whole_domain_for_links(self):
         self.config['moderation'] = {'links': {'allow': False}}

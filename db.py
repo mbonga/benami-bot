@@ -18,7 +18,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
@@ -39,6 +39,13 @@ _SCHEDULE_EVENTS_TABLE = '''CREATE TABLE schedule_events (
 _ALLOWED_LINK_DOMAINS_TABLE = '''CREATE TABLE allowed_link_domains (
     chat_id INTEGER NOT NULL, domain TEXT NOT NULL, added_by INTEGER,
     added_at TEXT NOT NULL, PRIMARY KEY (chat_id, domain))'''
+_REPOST_SETTINGS_TABLE = '''CREATE TABLE repost_settings (
+    chat_id INTEGER PRIMARY KEY, allow_reposts INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL)'''
+_REPOST_SOURCES_TABLE = '''CREATE TABLE repost_sources (
+    chat_id INTEGER NOT NULL, source_id INTEGER NOT NULL, source_type TEXT NOT NULL,
+    title TEXT, username TEXT, list_type TEXT NOT NULL CHECK (list_type IN ('white', 'black')),
+    added_by INTEGER, added_at TEXT NOT NULL, PRIMARY KEY (chat_id, source_id))'''
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -80,6 +87,8 @@ _SCHEMA = (
     _MUSIC_HISTORY_INDEX,
     _SCHEDULE_EVENTS_TABLE,
     _ALLOWED_LINK_DOMAINS_TABLE,
+    _REPOST_SETTINGS_TABLE,
+    _REPOST_SOURCES_TABLE,
 )
 
 
@@ -133,6 +142,13 @@ class Database:
                     conn.execute('PRAGMA user_version = 5')
                     version = 5
                     logger.info('База данных обновлена до версии 5')
+                if app == _APPLICATION_ID and version == 5:
+                    # v5 → v6: настройка репостов и списки источников по чатам.
+                    conn.execute(_REPOST_SETTINGS_TABLE)
+                    conn.execute(_REPOST_SOURCES_TABLE)
+                    conn.execute('PRAGMA user_version = 6')
+                    version = 6
+                    logger.info('База данных обновлена до версии 6')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -426,5 +442,59 @@ class Database:
         rows = self._query(chat_id, '''SELECT domain FROM allowed_link_domains
             WHERE chat_id = ? ORDER BY domain''').fetchall()
         return [row['domain'] for row in rows]
+
+    # ========================================================
+    # НАСТРОЙКА РЕПОСТОВ И СПИСКИ ИСТОЧНИКОВ
+    # ========================================================
+
+    async def get_reposts_allowed(self, chat_id: int) -> bool:
+        row = self._query(chat_id, 'SELECT allow_reposts FROM repost_settings WHERE chat_id = ?').fetchone()
+        return bool(row['allow_reposts']) if row else True
+
+    async def set_reposts_allowed(self, chat_id: int, allowed: bool):
+        self._query(chat_id, '''INSERT INTO repost_settings (chat_id, allow_reposts, updated_at)
+            VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET
+            allow_reposts = excluded.allow_reposts, updated_at = excluded.updated_at''',
+                    1 if allowed else 0, _now())
+
+    async def get_repost_list_type(self, chat_id: int, source_id: int) -> Optional[str]:
+        row = self._query(chat_id,
+                          'SELECT list_type FROM repost_sources WHERE chat_id = ? AND source_id = ?',
+                          source_id).fetchone()
+        return row['list_type'] if row else None
+
+    async def set_repost_source(self, chat_id: int, source_id: int, source_type: str,
+                                title: Optional[str], username: Optional[str],
+                                list_type: str, added_by: Optional[int] = None):
+        self._query(chat_id, '''INSERT INTO repost_sources
+            (chat_id, source_id, source_type, title, username, list_type, added_by, added_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, source_id) DO UPDATE SET
+            source_type = excluded.source_type, title = excluded.title, username = excluded.username,
+            list_type = excluded.list_type, added_by = excluded.added_by, added_at = excluded.added_at''',
+                    source_id, source_type, title, username, list_type, added_by, _now())
+
+    async def remove_repost_source(self, chat_id: int, source_id: int) -> bool:
+        result = self._query(chat_id,
+                             'DELETE FROM repost_sources WHERE chat_id = ? AND source_id = ?',
+                             source_id)
+        return result.rowcount > 0
+
+    async def get_repost_sources(self, chat_id: int, list_type: Optional[str] = None) -> list:
+        if list_type is None:
+            rows = self._query(chat_id, '''SELECT * FROM repost_sources WHERE chat_id = ?
+                ORDER BY source_type, source_id''').fetchall()
+        else:
+            rows = self._query(chat_id, '''SELECT * FROM repost_sources WHERE chat_id = ?
+                AND list_type = ? ORDER BY source_type, source_id''', list_type).fetchall()
+        return [dict(row) for row in rows]
+
+    async def find_repost_source_by_username(self, chat_id: int, username: str) -> Optional[dict]:
+        name = username.lstrip('@').strip()
+        if not name:
+            return None
+        row = self._query(chat_id, '''SELECT * FROM repost_sources
+            WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1''', name).fetchone()
+        return dict(row) if row else None
 
     get_mute_logs = get_mute_log
