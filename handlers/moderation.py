@@ -1,531 +1,274 @@
-"""Хендлеры модерации чата."""
+"""Команды стражи и автоматическая модерация управляемых групп."""
 
-import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+import time
+from collections import OrderedDict, deque
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from aiogram import F, Router, types
+from aiogram import Bot, F, Router, types
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
+
+from .access import is_guard
 
 router = Router()
 logger = logging.getLogger(__name__)
-
 MSK = ZoneInfo("Europe/Moscow")
-
-# Хранилище для отслеживания частоты сообщений (в памяти)
-message_counts: dict[int, list[datetime]] = {}
+GROUP_TYPES = {"group", "supergroup"}
 
 
-def get_username(user: types.User) -> Optional[str]:
-    return user.username if user.username else None
+def _managed(message: types.Message, config: dict) -> bool:
+    return message.chat.type in GROUP_TYPES and message.chat.id in config.get("chats", [])
 
 
-# ============================================================
-# УТИЛИТЫ
-# ============================================================
+def _name(user: types.User) -> str:
+    return f"@{user.username}" if user.username else user.first_name
 
-async def _resolve_target(message: types.Message, bot: types.Bot, db, args_str: str = "") -> dict:
-    """Определить target user: по реплаю или по аргументу."""
-    result = {"user": None, "username": None, "error": None}
 
-    # Приоритет: реплай
-    if message.reply_to_message and message.reply_to_message.from_user:
-        result["user"] = message.reply_to_message.from_user
-        result["username"] = message.reply_to_message.from_user.username or str(message.reply_to_message.from_user.id)
-        return result
+def _with_reason(text: str, reason: str) -> str:
+    text = f"{text}\nПричина: {reason}" if reason else text
+    return text if len(text) <= 4096 else text[:4095] + "…"
 
-    # Аргумент: @username
-    if args_str:
-        target_name = args_str.lstrip('@')
-        try:
-            result["user"] = await bot.get_chat(target_name)
-            result["username"] = target_name
-            return result
-        except Exception as e:
-            result["error"] = f"⛔ Не удалось найти пользователя: {e}"
-            return result
+
+async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    """Вернуть (проверенный участник, остальные аргументы) или объяснить отказ."""
+    if not _managed(message, config):
+        await message.answer("Здесь я не на страже. Отправь команду в группу, которую я охраняю.", parse_mode=None)
+        return None
+    if message.sender_chat or not message.from_user:
+        await message.answer("Отправь команду от своего имени: я должен узнать стражника.", parse_mode=None)
+        return None
+    chat_id = message.chat.id
+    if not await is_guard(bot, db, chat_id, message.from_user.id):
+        await message.answer("Такой приказ я принимаю только от стражи этой группы.", parse_mode=None)
+        return None
+
+    args = (command.args or "").strip()
+    reply = message.reply_to_message
+    if reply:
+        if reply.sender_chat or not reply.from_user:
+            await message.answer("За именем чата я не вижу гостя. Отправь команду без ответа и укажи его числовой ID.", parse_mode=None)
+            return None
+        target_id = reply.from_user.id
     else:
-        result["error"] = "Не указан пользователь. Используйте @username или отправьте команду реплаем."
-        return result
+        parts = args.split(maxsplit=1)
+        if not parts or not re.fullmatch(r"[1-9][0-9]{0,15}", parts[0]):
+            await message.answer("Ответь на сообщение гостя или укажи его числовой ID. По одному @имени я его не узнаю.", parse_mode=None)
+            return None
+        target_id = int(parts[0])
+        args = parts[1] if len(parts) > 1 else ""
+
+    # В старом сообщении может остаться автор, который уже ушёл или забанен.
+    # Особенно важно для /kick: уже выданный бан снимать нельзя.
+    try:
+        member = await bot.get_chat_member(chat_id, target_id)
+    except TelegramAPIError:
+        logger.warning("Не удалось проверить участника %s в чате %s", target_id, chat_id, exc_info=True)
+        await message.answer("Я не смог проверить участника. Уточни его ID и мои права в группе.", parse_mode=None)
+        return None
+    if member.status in {"left", "kicked"} or (member.status == "restricted" and not member.is_member):
+        await message.answer("Сейчас этого гостя нет в группе. Я ничего не изменил.", parse_mode=None)
+        return None
+    if member.user.is_bot or member.status in {"creator", "administrator"} or await db.is_local_guard(target_id, chat_id):
+        await message.answer("Я не применяю эту меру к стражникам и ботам.", parse_mode=None)
+        return None
+    return member.user, args
 
 
-async def _user_mention(user: types.User) -> str:
-    """Форматирование упоминания: @username или first_name."""
-    if user.username:
-        return f"@{user.username}"
-    return user.first_name or str(user.id)
+async def _log(message: types.Message, db, user: types.User, action: str, reason: str, *, automatic: bool = False):
+    await db.log_moderation(
+        user.id, user.username, action, reason or None,
+        admin_id=None if automatic else message.from_user.id,
+        chat_id=message.chat.id, message_id=message.message_id,
+    )
 
-
-async def _is_target_admin(target_id: int, db) -> bool:
-    """Проверить, является ли пользователь админом."""
-    return await db.is_admin(target_id)
-
-
-# ============================================================
-# /warn
-# ============================================================
 
 @router.message(Command("warn"))
-async def cmd_warn(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Предупреждение: /warn @user причина"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("🛡️ Не тебе раздавать замечания. Это дело стражи.")
-
-    # Аргументы
-    raw = command.args.strip() if command.args else ""
-
-    # Разбираем: @username причина (или только причина при реплае)
-    if raw:
-        parts = raw.split(max=1)
-        target_name = parts[0].lstrip('@')
-        reason = parts[1] if len(parts) > 1 else ""
-    else:
-        target_name = ""
-        reason = ""
-
-    resolved = await _resolve_target(message, bot, db, target_name)
-    target_user = resolved["user"]
-    target_username = resolved["username"]
-    error = resolved["error"]
-
-    if error:
-        return await message.answer(error)
-
-    # Причина
+async def cmd_warn(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    target = await _prepare(message, command, bot, db, config)
+    if not target:
+        return
+    user, reason = target
     if not reason:
-        return await message.answer("⚠️ Стража не выносит предупреждений без причины. Укажи её: /warn @user причина")
-
-    chat_id = message.chat.id
-    # Лог
-    await db.log_moderation(target_user.id, target_username, "WARN", reason, message.from_user.id, chat_id)
-
-    # Сообщение нарушителю
-    await bot.send_message(
-        target_user.id,
-        f"⚠️ {await _user_mention(target_user)}, стража делает тебе предупреждение. Причина: {reason}. Это первое и последнее устное замечание. Следующее нарушение — молчание или изгнание.",
-    )
-
-    # Сообщение в чат
-    await message.answer(f"⚠️ {await _user_mention(target_user)}, стража делает тебе предупреждение. Причина: {reason}. Это первое и последнее устное замечание. Следующее нарушение — молчание или изгнание.")
+        return await message.answer("Мне нужна причина. В ответе гостю напиши /warn причина, а без ответа — /warn ID причина.", parse_mode=None)
+    text = _with_reason(f"⚠️ {_name(user)}, это предупреждение. У моих ворот так не поступают.", reason)
+    await message.answer(text, parse_mode=None)
+    await _log(message, db, user, "WARN", reason)
+    try:
+        notice = f"⚠️ Говорит Бен-Ами. Я оставил тебе предупреждение в группе «{message.chat.title}»."
+        await bot.send_message(user.id, _with_reason(notice, reason), parse_mode=None)
+    except TelegramAPIError:
+        # Участник не обязан открывать личку с ботом; предупреждение в группе уже доставлено.
+        logger.info("Не доставлено личное предупреждение участнику %s", user.id)
 
 
-# ============================================================
-# /mute
-# ============================================================
+def _mute_args(args: str) -> tuple[timedelta | None, str]:
+    parts = args.split(maxsplit=1)
+    if not parts or not re.match(r"[+\-]?\d", parts[0]):
+        return None, args
+    # Не превращать опечатку вроде 0m или 10s в бессрочный мут. Telegram
+    # считает сроки менее 30 секунд и более 366 дней бессрочными.
+    match = re.fullmatch(r"([0-9]{1,6})([mhd])", parts[0])
+    if not match:
+        raise ValueError("duration")
+    amount, unit = match.groups()
+    minutes = int(amount) * {"m": 1, "h": 60, "d": 1440}[unit]
+    if not 1 <= minutes <= 365 * 1440:
+        raise ValueError("duration")
+    return timedelta(minutes=minutes), parts[1] if len(parts) > 1 else ""
+
 
 @router.message(Command("mute"))
-async def cmd_mute(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Запретить писать: /mute @user [время] причина"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("🛡️ Молчать здесь можешь только ты сам. Команда не для тебя.")
-
-    raw = command.args.strip() if command.args else ""
-    args = raw.split()
-
-    # Разбираем аргументы
-    target_name = ""
-    duration_str = None
-    reason = ""
-
-    if args:
-        target_name = args[0].lstrip('@')
-
-        # Проверяем, является ли второй аргумент временем
-        if len(args) > 1:
-            test = args[1]
-            if test.endswith('m') and test[:-1].isdigit():
-                duration_str = test
-                reason = ' '.join(args[2:]) if len(args) > 2 else "Модерация"
-            elif test.endswith('h') and test[:-1].isdigit():
-                duration_str = test
-                reason = ' '.join(args[2:]) if len(args) > 2 else "Модерация"
-            elif test.endswith('d') and test[:-1].isdigit():
-                duration_str = test
-                reason = ' '.join(args[2:]) if len(args) > 2 else "Модерация"
-            else:
-                reason = ' '.join(args[1:])
-        else:
-            reason = ""
-
-    # Разрешаем target (реплай или аргумент)
-    remaining_args = ' '.join(args[1:]) if args else ""
-    resolved = await _resolve_target(message, bot, db, target_name)
-    target_user = resolved["user"]
-    target_username = resolved["username"]
-    error = resolved["error"]
-
-    if error:
-        return await message.answer(error)
-
-    # Парсим длительность
-    is_eternal = False
-    if duration_str:
-        duration = _parse_duration(duration_str)
-        if duration is None:
-            return await message.answer("⛔ Неверный формат времени. Используйте: 15m, 1h, 1d")
-    else:
-        # Бессрочно
-        duration = timedelta()
-        is_eternal = True
-
-    chat_id = message.chat.id
-    try:
-        # Баним (chat_restrict)
-        if is_eternal:
-            await bot.restrict_chat_member(
-                chat_id,
-                target_user.id,
-                types.ChatPermissions(
-                    can_send_messages=False,
-                    can_send_audios=False,
-                    can_send_documents=False,
-                    can_send_photos=False,
-                    can_send_videos=False,
-                    can_send_video_notes=False,
-                    can_send_voice_notes=False,
-                    can_send_polls=False,
-                    can_send_other_messages=False,
-                    can_add_web_page_previews=False,
-                    can_change_info=False,
-                    can_invite_users=False,
-                    can_pin_messages=False,
-                ),
-            )
-            await db.log_mute(target_user.id, target_username, None, reason, message.from_user.id, chat_id)
-            await message.answer(f"🔇 {await _user_mention(target_user)}, голос у тебя отнят до особого распоряжения стражи. Причина: {reason}.")
-
-            # Нет конечной даты — размут только по /unmute
-        else:
-            muted_until = datetime.now(MSK) + duration
-            await bot.restrict_chat_member(
-                chat_id,
-                target_user.id,
-                types.ChatPermissions(
-                    can_send_messages=False,
-                    can_send_audios=False,
-                    can_send_documents=False,
-                    can_send_photos=False,
-                    can_send_videos=False,
-                    can_send_video_notes=False,
-                    can_send_voice_notes=False,
-                    can_send_polls=False,
-                    can_send_other_messages=False,
-                    can_add_web_page_previews=False,
-                    can_change_info=False,
-                    can_invite_users=False,
-                    can_pin_messages=False,
-                ),
-                until_date=int(muted_until.timestamp()),
-            )
-            await db.log_mute(target_user.id, target_username, muted_until.isoformat(), reason, message.from_user.id, chat_id)
-            await message.answer(f"🔇 {await _user_mention(target_user)}, рот на замок. Ты лишён голоса на {duration_str}. Причина: {reason}. Стража не спит.")
-
-            # Планируем размут
-            asyncio.create_task(_unmute_task(bot, chat_id, target_user.id, duration, db, reason, message.from_user.id))
-    except Exception as e:
-        return await message.answer(f"⛔ Ошибка при мути: {e}")
-
-
-# ============================================================
-# /ban
-# ============================================================
-
-@router.message(Command("ban"))
-async def cmd_ban(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Изгнать из дворца: /ban @user причина"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("🛡️ Изгнание — дело стражи, а не гостей.")
-
-    raw = command.args.strip() if command.args else ""
-    parts = raw.split(max=1)
-    target_name = parts[0].lstrip('@') if parts else ""
-    reason = parts[1] if len(parts) > 1 else ""
-
-    resolved = await _resolve_target(message, bot, db, target_name)
-    target_user = resolved["user"]
-    target_username = resolved["username"]
-    error = resolved["error"]
-
-    if error:
-        return await message.answer(error)
-
-    if not reason:
-        reason = "Не указана"
-
-    # Проверка: цель — админ?
-    if await _is_target_admin(target_user.id, db):
-        return await message.answer("🛡️ Стража не поднимает руку на стражу. Изгнание отменено.")
-
-    try:
-        chat_id = message.chat.id
-        await bot.ban_chat_member(chat_id, target_user.id)
-        await db.log_moderation(target_user.id, target_username, "BAN", reason, message.from_user.id, chat_id)
-        await message.answer(f"🚪 {await _user_mention(target_user)} изгнан из дворца. Причина: {reason}. Ворота за тобой закрыты.")
-    except Exception as e:
-        return await message.answer(f"⛔ Ошибка при бане: {e}")
-
-
-# ============================================================
-# /kick
-# ============================================================
-
-@router.message(Command("kick"))
-async def cmd_kick(message: types.Message, command: CommandObject, bot: types.Bot, db, config):
-    """Выдворить из чата: /kick @user причина"""
-    if not await _is_admin(message.from_user.id, db):
-        return await message.answer("🛡️ Выдворять гостей может только стража.")
-
-    raw = command.args.strip() if command.args else ""
-    parts = raw.split(max=1)
-    target_name = parts[0].lstrip('@') if parts else ""
-    reason = parts[1] if len(parts) > 1 else ""
-
-    resolved = await _resolve_target(message, bot, db, target_name)
-    target_user = resolved["user"]
-    target_username = resolved["username"]
-    error = resolved["error"]
-
-    if error:
-        return await message.answer(error)
-
-    if not reason:
-        reason = "Не указана"
-
-    try:
-        chat_id = message.chat.id
-        await bot.kick_chat_member(chat_id, target_user.id)
-        await db.log_moderation(target_user.id, target_username, "KICK", reason, message.from_user.id, chat_id)
-        await message.answer(f"🚶 {await _user_mention(target_user)} выдворен за ворота. Причина: {reason}. Вернуться сможешь, но проверку пройдёшь заново.")
-    except Exception as e:
-        return await message.answer(f"⛔ Ошибка при кике: {e}")
-
-
-# ============================================================
-# /rules
-# ============================================================
-
-@router.message(Command("rules"))
-async def cmd_rules(message: types.Message, db):
-    """Показать правила дворца."""
-    is_admin = await db.is_admin(message.from_user.id)
-
-    # Базовые правила (для всех)
-    basic_rules = (
-        "📜 Правила дворца:\n\n"
-        "Без спама и флуда.\n"
-        "Ссылки — только с разрешения стражи.\n"
-        "Уважай гостей и стражу.\n"
-        "Нарушишь — предупреждение, затем молчание или изгнание.\n"
-        "Соблюдай — и ворота для тебя открыты."
-    )
-
-    # Расширенные правила (для админов)
-    full_rules = (
-        "📜 Правила дворца (полный свиток):\n\n"
-        "Без спама, флуда и повторов.\n"
-        "Ссылки и реклама — только с разрешения стражи.\n"
-        "Уважение к гостям и страже.\n"
-        "Наказания: /warn → /mute → /kick → /ban.\n"
-        "Апелляции — только через стражу в личке."
-    )
-
-    if is_admin:
-        await message.answer(full_rules, parse_mode="HTML")
-    else:
-        await message.answer(basic_rules, parse_mode="HTML")
-
-
-# ============================================================
-# АВТОМАТИЧЕСКАЯ МОДЕРАЦИЯ
-# ============================================================
-
-@router.message(F.text)
-async def message_moderation(message: types.Message, bot: types.Bot, db, config):
-    """Автоматическая модерация сообщений."""
-    chat_id = message.chat.id
-    if chat_id not in config.get('chats', []):
+async def cmd_mute(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    target = await _prepare(message, command, bot, db, config)
+    if not target:
         return
-
-    user_id = message.from_user.id
-    text = message.text or ""
-
-    # Проверка спама/частых сообщений
-    spam_config = config.get('moderation', {}).get('spam', {})
-    if spam_config.get('max_messages'):
-        max_msgs = spam_config['max_messages']
-        window = spam_config['time_window']
-        if await _check_spam(user_id, window, max_msgs, db, message, bot):
-            return
-
-    # Проверка ссылок
-    links_config = config.get('moderation', {}).get('links', {})
-    if links_config.get('allow') is False:
-        if re.search(r'https?://', text):
-            await _handle_links(message, bot, db)
-            return
-
-    # Проверка матов (по regex pattern из config)
-    profanity_config = config.get('moderation', {}).get('profanity', {})
-    if profanity_config.get('enabled'):
-        pattern = profanity_config.get('pattern')
-        if pattern:
-            try:
-                if re.search(pattern, text, re.IGNORECASE):
-                    await _handle_profanity(message, bot, db)
-                    return
-            except re.error as e:
-                logger.error("Неверный regex pattern для профанити: %s", e)
-        else:
-            words = profanity_config.get('words', [])
-            if words and any(word.lower() in text.lower() for word in words):
-                await _handle_profanity(message, bot, db)
-                return
-
-    # Проверка частоты сообщений
-    freq_config = config.get('moderation', {}).get('frequency', {})
-    if freq_config.get('max_per_minute'):
-        max_per_min = freq_config['max_per_minute']
-        await _check_frequency(user_id, max_per_min, db, message, bot)
-
-
-# ============================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ============================================================
-
-async def _check_spam(user_id: int, window: int, max_msgs: int, db, message: types.Message, bot: types.Bot) -> bool:
-    """Проверка на спам (частые сообщения)."""
-    now = datetime.now(MSK)
-    if user_id not in message_counts:
-        message_counts[user_id] = []
-
-    cutoff = now - timedelta(seconds=window)
-    message_counts[user_id] = [t for t in message_counts[user_id] if t > cutoff]
-
-    if len(message_counts[user_id]) >= max_msgs:
-        await _handle_spam(user_id, message, bot, db)
-        return True
-
-    message_counts[user_id].append(now)
-    return False
-
-
-async def _check_frequency(user_id: int, max_per_minute: int, db, message: types.Message, bot: types.Bot):
-    """Проверка частоты сообщений."""
-    now = datetime.now(MSK)
-    if user_id not in message_counts:
-        message_counts[user_id] = []
-
-    cutoff = now - timedelta(minutes=1)
-    message_counts[user_id] = [t for t in message_counts[user_id] if t > cutoff]
-
-    if len(message_counts[user_id]) >= max_per_minute:
-        await _handle_frequency(user_id, message, bot, db, max_per_minute)
-
-
-async def _handle_links(message: types.Message, bot: types.Bot, db):
-    """Обработка ссылок."""
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    await db.log_moderation(user_id, get_username(message.from_user), "LINK_BLOCK", "Запрещённые ссылки", message.from_user.id, chat_id, message.message_id)
-    await message.delete()
-    await bot.send_message(
-        chat_id,
-        "🔗 Ссылки запрещены. Удалено ваше сообщение.",
-        reply_to_message_id=message.message_id,
-    )
-
-
-async def _handle_profanity(message: types.Message, bot: types.Bot, db):
-    """Обработка мата."""
-    user_id = message.from_user.id
-    chat_id = message.chat.id
-    await db.log_moderation(user_id, get_username(message.from_user), "PROFANITY", "Неприемлемый контент", message.from_user.id, chat_id, message.message_id)
-    await message.delete()
-    await bot.send_message(
-        chat_id,
-        "⚠️ Сообщение удалено за неприемлемый контент.",
-        reply_to_message_id=message.message_id,
-    )
-
-
-async def _handle_spam(user_id: int, message: types.Message, bot: types.Bot, db):
-    """Обработка спама."""
-    username = get_username(message.from_user)
-    chat_id = message.chat.id
-    await db.log_moderation(user_id, username, "SPAM", "Спам: превышение частоты", message.from_user.id, chat_id, message.message_id)
-    await message.delete()
-    await bot.send_message(
-        chat_id,
-        "⛔ Спам обнаружен. Сообщение удалено.",
-        reply_to_message_id=message.message_id,
-    )
-
-
-async def _handle_frequency(user_id: int, message: types.Message, bot: types.Bot, db, max_per_min: int):
-    """Обработка частых сообщений."""
-    username = get_username(message.from_user)
-    chat_id = message.chat.id
-    await db.log_moderation(user_id, username, "FREQUENCY", f"Частые сообщения: {max_per_min}/мин", message.from_user.id, chat_id, message.message_id)
-    await message.delete()
-    await bot.send_message(
-        chat_id,
-        "⛔ Слишком частые сообщения. Удалено.",
-        reply_to_message_id=message.message_id,
-    )
-
-
-async def _unmute_task(bot: types.Bot, chat_id: int, user_id: int, duration: timedelta, db, reason: str, admin_id: int):
-    """Размут пользователя после истечения срока."""
-    await asyncio.sleep(duration.total_seconds())
+    user, args = target
+    if message.chat.type != "supergroup":
+        return await message.answer("Я могу ограничить отправку сообщений только в супергруппе.", parse_mode=None)
+    try:
+        duration, reason = _mute_args(args)
+    except ValueError:
+        return await message.answer("Я не разобрал срок. Укажи от минуты до 365 дней: например, 15m, 1h или 1d.", parse_mode=None)
+    until = datetime.now(MSK).replace(microsecond=0) + duration if duration else None
     try:
         await bot.restrict_chat_member(
-            chat_id,
-            user_id,
-            types.ChatPermissions(
-                can_send_messages=True,
-                can_send_audios=True,
-                can_send_documents=True,
-                can_send_photos=True,
-                can_send_videos=True,
-                can_send_video_notes=True,
-                can_send_voice_notes=True,
-                can_send_polls=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-                can_change_info=True,
-                can_invite_users=True,
-                can_pin_messages=True,
-            ),
+            message.chat.id, user.id, permissions=types.ChatPermissions(can_send_messages=False),
+            until_date=int(until.timestamp()) if until else None,
         )
-        await db.log_moderation(user_id, None, "UNMUTE", f"Размут после: {reason}", admin_id, chat_id)
-        logger.info("Пользователь %s размучен", user_id)
-    except Exception as e:
-        logger.warning("Ошибка при размуте: %s", e)
+    except TelegramAPIError:
+        logger.warning("Не удалось ограничить участника %s в чате %s", user.id, message.chat.id, exc_info=True)
+        return await message.answer("Я не смог ограничить отправку. Проверь моё право ограничивать участников.", parse_mode=None)
+    await db.log_mute(user.id, user.username, until.isoformat() if until else None, reason or None,
+                      admin_id=message.from_user.id, chat_id=message.chat.id)
+    await _log(message, db, user, "MUTE", reason)
+    term = f"до {until:%d.%m.%Y %H:%M} МСК" if until else "до снятия ограничения"
+    notice = f"🔇 {_name(user)}, побудь слушателем во дворе. Писать в группе нельзя {term}."
+    await message.answer(_with_reason(notice, reason), parse_mode=None)
 
 
-def _parse_duration(duration_str: str) -> Optional[timedelta]:
-    """Парсинг длительности (1h, 30m, 1d)."""
-    if duration_str.endswith('h'):
+@router.message(Command("ban"))
+async def cmd_ban(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    target = await _prepare(message, command, bot, db, config)
+    if not target:
+        return
+    user, reason = target
+    try:
+        await bot.ban_chat_member(message.chat.id, user.id)
+    except TelegramAPIError:
+        logger.warning("Не удалось заблокировать участника %s в чате %s", user.id, message.chat.id, exc_info=True)
+        return await message.answer("Не удалось закрыть ворота. Проверь моё право исключать участников.", parse_mode=None)
+    await _log(message, db, user, "BAN", reason)
+    if message.chat.type == "supergroup":
+        text = f"🚪 {_name(user)}, я закрыл ворота. Вход в эту группу для тебя запрещён."
+    else:
+        text = f"🚪 {_name(user)}, я проводил тебя за ворота этой группы."
+    await message.answer(_with_reason(text, reason), parse_mode=None)
+
+
+@router.message(Command("kick"))
+async def cmd_kick(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    target = await _prepare(message, command, bot, db, config)
+    if not target:
+        return
+    user, reason = target
+    try:
+        if message.chat.type == "supergroup":
+            # unbanChatMember в этом режиме исключает действующего участника
+            # без запрета на повторный вход и без пары «бан → разбан».
+            await bot.unban_chat_member(message.chat.id, user.id, only_if_banned=False)
+        else:
+            # В обычной группе banChatMember исключает без постоянного запрета.
+            await bot.ban_chat_member(message.chat.id, user.id)
+    except TelegramAPIError:
+        logger.warning("Не удалось исключить участника %s из чата %s", user.id, message.chat.id, exc_info=True)
+        return await message.answer("Я не смог исключить гостя. Проверь моё право исключать участников.", parse_mode=None)
+    await _log(message, db, user, "KICK", reason)
+    await message.answer(_with_reason(f"{_name(user)}, я проводил тебя за ворота. Ты можешь вернуться в группу.", reason), parse_mode=None)
+
+
+@router.message(Command("rules"))
+async def cmd_rules(message: types.Message, db, config):
+    if not _managed(message, config):
+        return await message.answer("Отправь /rules в группе, которую я охраняю. Там я покажу её действующие правила.", parse_mode=None)
+    rules = await db.get_rules(message.chat.id)
+    if not rules.strip():
+        return await message.answer("Свиток пока пуст. Спроси о правилах у хозяина двора.", parse_mode=None)
+    for start in range(0, len(rules), 4096):
+        await message.answer(rules[start:start + 4096], parse_mode=None)
+
+
+class _RollingLimit:
+    """Независимое скользящее окно; храним только недавние пары (чат, автор)."""
+
+    def __init__(self):
+        self.recent: OrderedDict[tuple[int, int], deque[float]] = OrderedDict()
+
+    def exceeded(self, key: tuple[int, int], now: float, window: int, limit: int) -> bool:
+        if window <= 0 or limit <= 0:
+            return False
+        cutoff = now - window
+        while self.recent and next(iter(self.recent.values()))[-1] <= cutoff:
+            self.recent.popitem(last=False)
+        events = self.recent.pop(key, deque())
+        while events and events[0] <= cutoff:
+            events.popleft()
+        exceeded = len(events) >= limit
+        events.append(now)
+        while len(events) > limit:
+            events.popleft()
+        self.recent[key] = events
+        return exceeded
+
+
+_spam = _RollingLimit()
+_frequency = _RollingLimit()
+
+
+def _has_profanity(text: str, settings: dict) -> bool:
+    if not settings.get("enabled"):
+        return False
+    pattern = settings.get("pattern")
+    if pattern:
         try:
-            return timedelta(hours=int(duration_str[:-1]))
-        except ValueError:
-            return None
-    elif duration_str.endswith('m'):
-        try:
-            return timedelta(minutes=int(duration_str[:-1]))
-        except ValueError:
-            return None
-    elif duration_str.endswith('d'):
-        try:
-            return timedelta(days=int(duration_str[:-1]))
-        except ValueError:
-            return None
-    return None
+            return re.search(pattern, text, re.IGNORECASE) is not None
+        except re.error:
+            logger.warning("Некорректное регулярное выражение фильтра лексики", exc_info=True)
+            return False
+    return any(word and word.casefold() in text.casefold() for word in settings.get("words", []))
 
 
-async def _is_admin(user_id: int, db) -> bool:
-    """Проверить, является ли пользователь админом."""
-    return await db.is_admin(user_id)
+@router.message(F.chat.type.in_(GROUP_TYPES), F.text)
+async def message_moderation(message: types.Message, bot: Bot, db, config):
+    if not _managed(message, config) or message.sender_chat or not message.from_user or message.from_user.is_bot:
+        return
+    settings = config.get("moderation", {})
+    spam = settings.get("spam", {})
+    per_minute = settings.get("frequency", {}).get("max_per_minute", 0)
+    key = (message.chat.id, message.from_user.id)
+    now = time.monotonic()
+    # Каждый текст учитывается ровно один раз в каждом включённом окне.
+    burst = _spam.exceeded(key, now, spam.get("time_window", 0), spam.get("max_messages", 0))
+    frequent = _frequency.exceeded(key, now, 60, per_minute)
+    if burst:
+        action, reason, notice = "SPAM", "Превышен лимит за окно", "я убрал твоё сообщение. Не спеши, дай другим высказаться."
+    elif settings.get("links", {}).get("allow") is False and (
+        re.search(r"https?://", message.text, re.IGNORECASE) or any(e.type in {"url", "text_link"} for e in message.entities or [])
+    ):
+        action, reason, notice = "LINK_BLOCK", "Запрещённая ссылка", "я убрал твою ссылку. Здесь ссылки не разрешены."
+    elif _has_profanity(message.text, settings.get("profanity", {})):
+        action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
+    elif frequent:
+        action, reason, notice = "FREQUENCY", f"Превышен лимит {per_minute}/мин", "я убрал твоё сообщение. Подожди минуту, прежде чем снова взять слово."
+    else:
+        return
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        logger.warning("Не удалось удалить сообщение %s в чате %s", message.message_id, message.chat.id, exc_info=True)
+        return
+    await _log(message, db, message.from_user, action, reason, automatic=True)
+    # answer() сохраняет тему форума, но не ссылается ответом на удалённое сообщение.
+    await message.answer(f"{_name(message.from_user)}, {notice}", parse_mode=None)

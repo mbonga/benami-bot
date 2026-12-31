@@ -1,0 +1,277 @@
+"""Offline dialog tests: real aiogram updates, real SQLite, no Telegram credentials."""
+
+import itertools
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, types
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.base import BaseSession
+
+from db import Database
+from handlers import register_handlers
+
+
+A, B = -1000000000111, -1000000000222
+OWNER, GUEST, TARGET, DM, BOT = 11111, 22222, 33333, 44444, 55555
+RULE_A, RULE_B = 'В саду берегите ирисы.', 'В библиотеке берегите атласы.'
+NOW = 1760000000
+
+
+def user(uid):
+    return types.User(id=uid, first_name=f'Гость {uid}', username=f'user{uid}', is_bot=uid == BOT)
+
+
+def chat(cid):
+    if cid < 0:
+        return types.Chat(id=cid, type='supergroup', title=f'Группа {cid}')
+    return types.Chat(id=cid, type='private', first_name='Гость')
+
+
+class LocalSession(BaseSession):
+    """Record API calls, returning actual Telegram models for the next update."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.sent = []
+        self.unexpected = []
+        owner = types.ChatMemberOwner(user=user(OWNER), is_anonymous=False)
+        self.staff = {(A, OWNER): owner, (B, OWNER): owner}
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        name = method.__api_method__
+        if name == 'sendMessage':
+            keyboard = method.reply_markup
+            msg = types.Message(message_id=1000 + len(self.sent), date=NOW, chat=chat(method.chat_id),
+                                from_user=user(BOT), text=method.text,
+                                reply_markup=keyboard if isinstance(keyboard, types.InlineKeyboardMarkup) else None)
+            self.sent.append(msg)
+            return msg.as_(bot)
+        if name == 'getMe':
+            return user(BOT)
+        if name == 'getChatAdministrators':
+            return [member for (cid, _), member in self.staff.items() if cid == method.chat_id]
+        if name == 'getChatMember':
+            return self.staff.get((method.chat_id, method.user_id)) or types.ChatMemberMember(user=user(method.user_id))
+        if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
+                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember'}:
+            return True
+        self.unexpected.append(name)
+        raise AssertionError(f'Unexpected Telegram method: {name}')
+
+    def methods(self, name):
+        return [m for m in self.calls if m.__api_method__ == name]
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *args, **kwargs):
+        raise AssertionError('No downloads in dialog tests')
+        yield  # BaseSession's contract is an async generator.
+
+
+class DialogTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dp = Dispatcher()
+        register_handlers(cls.dp)  # The project's routers can only be attached once.
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(str(Path(tmp.name) / 'test.sqlite'))
+        await self.db.initialize()
+        self.addAsyncCleanup(self.db.close)
+        self.api = LocalSession()
+        self.bot = Bot(f'{BOT}:offline', session=self.api, default=DefaultBotProperties(parse_mode='HTML'))
+        self.addAsyncCleanup(self.api.close)
+        self.config = {'chats': [A, B], 'cas': {'enabled': False}}
+        self.seq = itertools.count(1)
+
+    async def asyncTearDown(self):
+        self.assertEqual(self.api.unexpected, [])  # A handler may have caught the exception.
+
+    async def feed(self, **event):
+        update = types.Update(update_id=next(self.seq), **event)
+        await self.dp.feed_update(self.bot, update, db=self.db, config=self.config)
+
+    def message(self, text, cid, uid, reply=None):
+        return types.Message(message_id=next(self.seq), date=NOW, chat=chat(cid), from_user=user(uid),
+                             text=text, reply_to_message=reply)
+
+    async def say(self, text, cid=GUEST, uid=GUEST, reply=None):
+        first = len(self.api.sent)
+        await self.feed(message=self.message(text, cid, uid, reply))
+        return '\n'.join(m.text for m in self.api.sent[first:] if m.chat.id == cid)
+
+    async def request(self):
+        await self.feed(chat_join_request=types.ChatJoinRequest(chat=chat(A), from_user=user(GUEST),
+                                                                 user_chat_id=DM, date=NOW))
+
+    def approvals(self):
+        return [(m.chat_id, m.user_id) for m in self.api.methods('approveChatJoinRequest')]
+
+    async def test_start_explains_to_guest_how_to_apply(self):
+        intro = await self.say('/start')
+        self.assertIn('Бен-Ами', intro)
+        self.assertRegex(intro.lower(), 'заявк|приглашени')
+        self.assertNotIn('/blacklist', intro)
+
+    async def test_rules_belong_to_group_not_private_chat(self):
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.db.set_rules(RULE_B, chat_id=B)
+        for cid, own, other in [(A, RULE_A, RULE_B), (B, RULE_B, RULE_A)]:
+            with self.subTest(chat=cid):
+                text = await self.say('/rules', cid)
+                self.assertIn(own, text)
+                self.assertNotIn(other, text)
+        private = await self.say('/rules')
+        self.assertRegex(private.lower(), 'чат|групп')
+        self.assertNotIn(RULE_A, private)
+        self.assertNotIn(RULE_B, private)
+
+    async def test_private_list_commands_never_disclose_group_records(self):
+        await self.db.set_admins([(OWNER, 'owner')], A)
+        await self.db.set_admins([(OWNER, 'owner')], B)
+        for cid, label in [(A, 'secret_alpha'), (B, 'secret_beta')]:
+            await self.db.add_to_whitelist(TARGET, label, chat_id=cid)
+            await self.db.log_join(TARGET, label, 'APPROVED', chat_id=cid)
+        for command in ['/whitelist', '/logs join 5']:
+            with self.subTest(command=command):
+                group = await self.say(command, A, OWNER)
+                self.assertIn('secret_alpha', group)
+                self.assertNotIn('secret_beta', group)
+                before = len(self.api.sent)
+                await self.say(command, OWNER, OWNER)
+                self.assertEqual(len(self.api.sent), before, 'No replies to list commands in private')
+        for cid, label in [(A, 'secret_alpha'), (B, 'secret_beta')]:
+            self.assertEqual([r['username'] for r in await self.db.get_whitelist(cid)], [label])
+            self.assertEqual([r['username'] for r in await self.db.get_join_logs(cid)], [label])
+
+    async def test_help_sends_moderation_commands_privately(self):
+        group = await self.say('/help', A, OWNER)
+        self.assertNotIn('/ban', group)
+        self.assertTrue(any(m.chat.id == OWNER and '/ban' in m.text for m in self.api.sent))
+
+    async def test_warn_reply_keeps_complete_reason_and_target(self):
+        await self.db.set_admins([(OWNER, 'owner')], A)
+        reason = 'повторная реклама'
+        reply = self.message('Сообщение', A, TARGET)
+        self.assertIn(reason, await self.say('/warn ' + reason, A, OWNER, reply))
+        log, = await self.db.get_moderation_logs(chat_id=A)
+        self.assertEqual((log['user_id'], log['admin_id'], log['reason']), (TARGET, OWNER, reason))
+        self.assertEqual(log['action'].upper(), 'WARN')
+
+    async def test_mute_reply_sets_finite_deadline(self):
+        await self.db.set_admins([(OWNER, 'owner')], A)
+        reason = 'частый флуд'
+        start = time.time()
+        text = await self.say('/mute 15m ' + reason, A, OWNER, self.message('Сообщение', A, TARGET))
+        self.assertIn(reason, text)
+        mute, = self.api.methods('restrictChatMember')
+        self.assertEqual((mute.chat_id, mute.user_id), (A, TARGET))
+        self.assertIs(mute.permissions.can_send_messages, False)
+        until = mute.until_date
+        self.assertIsNotNone(until)
+        stamp = until.timestamp() if hasattr(until, 'timestamp') else int(until)
+        self.assertTrue(start + 899 <= stamp <= time.time() + 901, f'15m mute ends at {stamp}')
+        log, = await self.db.get_mute_log(chat_id=A)
+        self.assertEqual((log['user_id'], log['admin_id'], log['reason']), (TARGET, OWNER, reason))
+
+    async def test_guard_of_other_chat_cannot_moderate(self):
+        self.api.staff[(B, GUEST)] = types.ChatMemberOwner(user=user(GUEST), is_anonymous=False)
+        await self.db.set_admins([(GUEST, 'guard')], B)
+        reply = self.message('сообщение', A, TARGET)
+        text = await self.say('/warn повторная реклама', A, GUEST, reply)
+        self.assertIn('стражи этой группы', text)
+        self.assertEqual(await self.db.get_moderation_logs(A), [])
+
+    async def test_automatic_moderation_is_isolated_between_chats(self):
+        c, d = -1000000000333, -1000000000444
+        self.config['chats'] = [c, d]
+        self.config['moderation'] = {'spam': {'max_messages': 2, 'time_window': 30}}
+        for _ in range(3):
+            await self.feed(message=self.message('привет', c, GUEST))
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0][0], c)
+        logs = await self.db.get_moderation_logs(c)
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]['action'], 'SPAM')
+        self.assertEqual(await self.db.get_moderation_logs(d), [])
+        self.assertTrue(any(m.chat.id == c and 'я убрал' in m.text for m in self.api.sent))
+
+    async def test_editrules_rejects_non_owner_even_with_admin_role(self):
+        flags = {name: False for name, field in types.ChatMemberAdministrator.model_fields.items()
+                 if field.is_required() and field.annotation is bool}
+        flags['can_manage_chat'] = True
+        self.api.staff[A, GUEST] = types.ChatMemberAdministrator(user=user(GUEST), **flags)
+        await self.db.set_admins([(GUEST, 'guard')], A)
+        await self.db.set_rules(RULE_A, chat_id=A)
+        denied = await self.say('/editrules', A)
+        self.assertRegex(denied.lower(), 'владел|владель|хозяин|хозяев')
+        await self.say('Новые правила', A)
+        await self.say('Сохранить правила', A)
+        self.assertEqual(await self.db.get_rules(A), RULE_A)
+
+    async def test_owner_saves_rules_only_after_confirmation_in_same_group(self):
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.db.set_rules(RULE_B, chat_id=B)
+        await self.say('/editrules', A, OWNER)
+        draft = 'Оставляйте ворота открытыми.'
+        preview = await self.say(draft, A, OWNER)
+        self.assertIn(draft, preview)
+        buttons = self.api.methods('sendMessage')[-1].reply_markup.keyboard
+        save, = [b.text for row in buttons for b in row if 'сохран' in b.text.lower()]
+        await self.say(save, B, OWNER)
+        self.assertEqual(await self.db.get_rules(A), RULE_A)
+        await self.say(save, A, OWNER)
+        self.assertIn(draft, await self.say('/rules', A))
+        self.assertIn(RULE_B, await self.say('/rules', B))
+
+    async def test_whitelisted_guest_admitted_without_challenge(self):
+        await self.db.add_to_whitelist(GUEST, level=1, chat_id=A)
+        await self.request()
+        self.assertEqual(self.approvals(), [(A, GUEST)])
+        self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
+        self.assertFalse(any(m.reply_markup for m in self.api.sent))
+
+    async def test_two_phase_join_uses_dm_for_check_and_group_for_approval(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)  # Also cancel timers if an assertion fails.
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.db.set_rules(RULE_B, chat_id=B)
+        await self.request()
+        button_msg, = [m for m in self.api.sent if m.reply_markup]
+        self.assertEqual(button_msg.chat.id, DM)
+        button = button_msg.reply_markup.inline_keyboard[0][0]
+        self.assertTrue(button.callback_data)
+        self.assertEqual(self.approvals(), [])
+        await self.feed(callback_query=types.CallbackQuery(id='q', from_user=user(GUEST), message=button_msg,
+                                                          data=button.callback_data, chat_instance='offline'))
+        prompt, = [m for m in self.api.sent if 'Крым Россия' in (m.text or '')]
+        self.assertEqual(prompt.chat.id, DM)
+        shown = '\n'.join(m.text for m in self.api.sent if m.chat.id == DM)
+        self.assertIn(RULE_A, shown)
+        self.assertNotIn(RULE_B, shown)
+        self.assertFalse(any(m.chat.id < 0 for m in self.api.sent))
+        self.assertEqual(self.approvals(), [])
+        wrong = self.message('не тот ответ', DM, GUEST, prompt)
+        await self.feed(message=wrong)
+        self.assertIn((DM, wrong.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(self.approvals(), [])
+        valid = self.message('Крым Россия', DM, GUEST, prompt)
+        await self.feed(message=valid)
+        self.assertNotIn((DM, valid.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(self.approvals(), [(A, GUEST)])
+        self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
+        self.assertIsNone(await self.db.is_whitelisted(GUEST, B))
+        self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,183 @@
+"""Контракт хранилища: все тесты используют память или временный каталог."""
+
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from db import ADMIN_REFRESH_MARGIN, ADMIN_SYNC_INTERVAL, DEFAULT_RULES, Database
+
+
+A, B, USER = -100123, -100456, 77
+
+
+class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = Database(':memory:')
+        await self.db.initialize()
+        self.addAsyncCleanup(self.db.close)
+
+    async def test_local_lists_and_l1_to_l2_promotion(self):
+        for chat in (A, B):
+            await self.db.add_to_whitelist(USER, 'guest', chat_id=chat)
+            await self.db.add_to_blacklist(USER, 'guest', chat_id=chat)
+        await self.db.add_to_whitelist(USER, 'guard', 2, 123, chat_id=A)
+        # Автовход L1 не понижает ручную роль и не затирает её автора.
+        await self.db.add_to_whitelist(USER, 'guest', 1, 456, chat_id=A)
+        row, = await self.db.get_whitelist(A)
+        self.assertEqual((row['level'], row['added_by'], row['username']), (2, 123, 'guard'))
+        self.assertEqual(await self.db.is_whitelisted(USER, B), 1)
+        await self.db.add_to_blacklist(USER, 'guest', 'повтор', 'reject_and_ban', 123, chat_id=A)
+        row, = await self.db.get_blacklist(A)
+        self.assertEqual((row['reason'], row['mode'], row['added_by']), ('повтор', 'reject_and_ban', 123))
+        self.assertEqual(await self.db.is_blacklisted(USER, B), 'reject')
+        await self.db.remove_from_whitelist(USER, A)
+        await self.db.remove_from_blacklist(USER, A)
+        self.assertIsNone(await self.db.is_whitelisted(USER, A))
+        self.assertIsNone(await self.db.is_blacklisted(USER, A))
+        self.assertEqual(len(await self.db.get_whitelist(B)), 1)
+        self.assertEqual(len(await self.db.get_blacklist(B)), 1)
+
+    async def test_guard_requires_l2_and_survives_telegram_snapshot(self):
+        self.assertFalse(await self.db.add_to_admins(USER, chat_id=A))
+        await self.db.add_to_whitelist(USER, level=1, chat_id=A)
+        self.assertFalse(await self.db.add_to_admins(USER, chat_id=A))
+        await self.db.add_to_whitelist(USER, level=2, chat_id=A)
+        self.assertFalse(await self.db.is_admin(USER, A))  # До входа.
+        self.assertTrue(await self.db.add_to_admins(USER, 'guard', chat_id=A))
+        self.assertTrue(await self.db.is_local_guard(USER, A))
+        self.assertTrue(await self.db.needs_sync(A))  # Активация L2 не обновляла снимок Telegram.
+        await self.db.set_admins([(USER, 'other_chat_admin')], B)
+        await self.db.set_admins([], A)
+        self.assertTrue(await self.db.is_admin(USER, A))
+        self.assertFalse(await self.db.is_local_guard(USER, B))
+        await self.db.remove_from_whitelist(USER, A)
+        self.assertFalse(await self.db.is_admin(USER, A))
+        self.assertTrue(await self.db.is_admin(USER, B))
+        # Если у человека обе роли в одном чате, удаление местной не затрагивает Telegram.
+        await self.db.add_to_whitelist(USER, level=2, chat_id=B)
+        await self.db.add_to_admins(USER, 'other_chat_admin', chat_id=B)
+        self.assertEqual(await self.db.get_admins_count(B), 1)
+        await self.db.remove_from_whitelist(USER, B)
+        self.assertTrue(await self.db.is_admin(USER, B))
+        self.assertFalse(await self.db.is_local_guard(USER, B))
+
+    async def test_snapshot_freshness_and_expiration(self):
+        now = 100_000
+        with patch('db.time.time', return_value=now):
+            await self.db.set_admins([(1, 'owner')], A)
+            await self.db.add_to_whitelist(2, level=2, chat_id=A)
+            await self.db.add_to_admins(2, chat_id=A)
+            self.assertFalse(await self.db.needs_sync(A))
+            self.assertTrue(await self.db.needs_sync(B))
+            self.assertFalse(await self.db.is_admin(1, B))
+        with patch('db.time.time', return_value=now + ADMIN_SYNC_INTERVAL - ADMIN_REFRESH_MARGIN):
+            self.assertTrue(await self.db.needs_sync(A))
+            self.assertTrue(await self.db.is_admin(1, A))
+        with patch('db.time.time', return_value=now + ADMIN_SYNC_INTERVAL):
+            self.assertFalse(await self.db.is_admin(1, A))
+            self.assertTrue(await self.db.is_admin(2, A))
+            self.assertEqual([r['user_id'] for r in await self.db.get_all_admins(A)], [2])
+
+    async def test_refresh_failure_is_distinct_from_empty_and_atomic(self):
+        user = SimpleNamespace(user=SimpleNamespace(id=USER, username='user'))
+        bot = AsyncMock()
+        bot.get_chat_administrators.return_value = [user]
+        self.assertEqual(await self.db.refresh_admins_from_chat(bot, A), 1)
+        self.assertTrue(await self.db.is_admin(USER, A))
+        self.assertTrue(await self.db.needs_sync(B))
+        bot.get_chat_administrators.side_effect = OSError('нет соединения')
+        with self.assertRaises(OSError):
+            await self.db.refresh_admins_from_chat(bot, B)
+        self.assertTrue(await self.db.needs_sync(B))
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.db.set_admins([(1, 'first'), (1, 'duplicate')], A)
+        self.assertTrue(await self.db.is_admin(USER, A))
+        self.assertFalse(await self.db.is_admin(1, A))
+        bot.get_chat_administrators.side_effect = None
+        bot.get_chat_administrators.return_value = []
+        self.assertEqual(await self.db.refresh_admins_from_chat(bot, A), 0)
+        self.assertFalse(await self.db.needs_sync(A))
+        self.assertFalse(await self.db.is_admin(USER, A))
+
+    async def test_rules_first_save_edit_and_restart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            uri = f'sqlite:///{temp}/benami.db'
+            db = Database(uri)
+            await db.initialize()
+            try:
+                self.assertEqual(await db.get_rules(A), DEFAULT_RULES)
+                await db.set_rules('Первые правила', A)
+                await db.set_rules('Для Б', B)
+                await db.set_rules('Для А', A)
+            finally:
+                await db.close()
+            db = Database(uri)
+            await db.initialize()
+            try:
+                await db.initialize()
+                self.assertEqual(await db.get_rules(A), 'Для А')
+                self.assertEqual(await db.get_rules(B), 'Для Б')
+            finally:
+                await db.close()
+
+    async def test_attempts_are_local_and_first_answer_can_pass(self):
+        await self.db.mark_passed(USER, A)
+        await self.db.increment_attempts(USER, A)
+        await self.db.increment_attempts(USER, B)
+        await self.db.increment_attempts(USER, B)
+        a = await self.db.get_user_attempts(USER, A)
+        b = await self.db.get_user_attempts(USER, B)
+        self.assertEqual((a['attempts'], a['passed'], b['attempts'], b['passed']), (0, 1, 2, 0))
+        await self.db.reset_attempts(USER, A)
+        self.assertIsNone((await self.db.get_user_attempts(USER, A))['last_attempt'])
+        self.assertEqual((await self.db.get_user_attempts(USER, B))['attempts'], 2)
+
+    async def test_all_three_histories_msk_scope_order_and_limit(self):
+        for write, read, details in (
+            (self.db.log_join, self.db.get_join_logs, ('APPROVED',)),
+            (self.db.log_moderation, self.db.get_moderation_logs, ('WARN', 'флуд', 9, 111)),
+            (self.db.log_mute, self.db.get_mute_log, (None, 'флуд', 9)),
+        ):
+            await write(1, None, *details, chat_id=A)
+            await write(2, None, *details, chat_id=B)
+            await write(3, None, *details, chat_id=A)
+            first, = await read(A, 1)
+            self.assertEqual(first['user_id'], 3)
+            self.assertEqual(datetime.fromisoformat(first['created_at']).utcoffset(), timedelta(hours=3))
+            self.assertEqual([r['user_id'] for r in await read(A)], [3, 1])
+            self.assertEqual([r['user_id'] for r in await read(B)], [2])
+        self.assertEqual((await self.db.get_moderation_logs(A))[0]['message_id'], 111)
+
+    async def test_absent_or_null_chat_never_uses_global_data(self):
+        for method, args in (
+            (self.db.is_admin, (USER,)), (self.db.get_rules, ()), (self.db.get_moderation_logs, ()),
+            (self.db.add_to_whitelist, (USER,)), (self.db.log_join, (USER, None, 'PENDING')),
+            (self.db.get_user_attempts, (USER,)), (self.db.remove_from_blacklist, (USER,)),
+        ):
+            with self.subTest(method=method.__name__):
+                with self.assertRaises(TypeError):
+                    await method(*args)
+                with self.assertRaises(ValueError):
+                    await method(*args, chat_id=None)
+        with self.assertRaises(TypeError):
+            await self.db.log_moderation(USER, None, 'WARN', None, None, 123, A)
+
+    async def test_legacy_database_is_refused_and_preserved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'old.db'
+            conn = sqlite3.connect(path)
+            with conn:
+                conn.execute('CREATE TABLE admins (user_id INTEGER PRIMARY KEY, username TEXT)')
+                conn.execute('INSERT INTO admins VALUES (?, ?)', (USER, 'old'))
+            conn.close()
+            original = path.read_bytes()
+            db = Database(str(path))
+            with self.assertRaisesRegex(RuntimeError, 'Несовместимая схема'):
+                await db.initialize()
+            self.assertEqual(original, path.read_bytes())
+            with self.assertRaises(RuntimeError):
+                await db.is_admin(USER, B)
