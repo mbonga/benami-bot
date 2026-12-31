@@ -424,15 +424,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('неверный ответ' in t.lower() for t in warnings))
         self.assertEqual((await self.db.get_user_attempts(GUEST, A))['attempts'], 1)
 
-        before = len(self.api.sent)
         no_reply = self.message('Крым Россия', A, GUEST)
         await self.feed(message=no_reply)
-        warnings = [m.text for m in self.api.sent[before:] if m.chat.id == A]
-        self.assertTrue(any('реплаем' in t.lower() for t in warnings))
-        self.assertEqual((await self.db.get_user_attempts(GUEST, A))['attempts'], 2)
-        self.assertIsNone(await self.db.is_whitelisted(GUEST, A))
-
-        await self.feed(message=self.message('Крым Россия', A, GUEST, prompt))
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, no_reply.message_id), deleted)
         self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
 
     async def test_blacklisted_join_request_is_declined_not_approved(self):

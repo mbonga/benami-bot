@@ -302,14 +302,11 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
                 chunk = await bot.send_message(check.chat_id, rules[start:start + 2000], parse_mode=None)
                 delete_later(bot, check.chat_id, chunk.message_id)
             question = (
-                f"{mention}, прочти правила выше. Чтобы пройти проверку, ответь на это сообщение фразой: "
+                f"{mention}, прочти правила выше. Чтобы пройти проверку, напиши в этот чат фразу: "
                 f"{CORRECT_ANSWER}\nБез кавычек. У тебя {CHECK_TIMEOUT_MINUTES} минут и {MAX_ATTEMPTS} попытки. "
-                "Если ошибёшься, ответь на это сообщение ещё раз."
+                "Можно написать обычным сообщением или ответом на это."
             )
-            prompt = await bot.send_message(
-                check.chat_id, question, parse_mode="HTML",
-                reply_markup=types.ForceReply(force_reply=True),
-            )
+            prompt = await bot.send_message(check.chat_id, question, parse_mode="HTML")
         except TelegramAPIError:
             logger.warning("Не смог отправить правила в чат: %s", key, exc_info=True)
             await _fail_check(check, bot, db, "Не смог отправить правила в чат")
@@ -356,10 +353,8 @@ async def handle_check_message(message: types.Message, bot: Bot, db, check_key: 
             await _expire(check, bot, db)
             return
 
-        is_reply = (message.reply_to_message is not None
-                    and message.reply_to_message.message_id == check.prompt_id)
         text = (message.text or "").strip()
-        correct = check.phase == "answer" and text == CORRECT_ANSWER and is_reply
+        correct = check.phase == "answer" and text == CORRECT_ANSWER
 
         if check.phase == "button":
             await _remove_message(bot, check.chat_id, message.message_id)
@@ -374,12 +369,8 @@ async def handle_check_message(message: types.Message, bot: Bot, db, check_key: 
             if remaining <= 0:
                 await _fail_check(check, bot, db, f"Исчерпаны попытки ({MAX_ATTEMPTS})")
                 return
-            if text == CORRECT_ANSWER:
-                warning = ("Это верная фраза, но ответить нужно именно на сообщение с вопросом — "
-                           f"реплаем. Осталось попыток: {remaining}.")
-            else:
-                warning = (f"Это неверный ответ. Ответь на сообщение с вопросом фразой «{CORRECT_ANSWER}». "
-                           f"Осталось попыток: {remaining}.")
+            warning = (f"Это неверный ответ. Напиши в чат фразу «{CORRECT_ANSWER}». "
+                       f"Осталось попыток: {remaining}.")
             await _warn(check, bot, warning)
             return
 
