@@ -1,13 +1,18 @@
-"""Хендлеры команд администраторов."""
+"""Хендлеры команд администраторов и владельца."""
 
+import asyncio
 import logging
 from typing import Optional
 
-from aiogram import Router, types
+from aiogram import F, Router, types
 from aiogram.filters import Command, CommandObject
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 router = Router()
 logger = logging.getLogger(__name__)
+
+# Хранилище для отслеживания редактирования правил
+editing_users: dict[int, dict] = {}
 
 
 @router.message(Command("refresh"))
@@ -263,6 +268,158 @@ async def cmd_reset(message: types.Message, db, config):
 
     await db.reset_all()
     await message.answer("🗑️ Все данные очищены.")
+
+
+# ============================================================
+# /help — ЭФЕМЕРНЫЙ СПИСОК КОМАНД ДЛЯ АДМИНОВ
+# ============================================================
+
+HELP_TEXT = (
+    "🛡️ *Команды стражи:*\n\n"
+    "*Управление доступом:*\n"
+    "/refresh — перечитать админов из чата\n"
+    "/blacklist @user [mode] [reason] — в чёрный список\n"
+    "/removeblacklist @user — из чёрного списка\n"
+    "/whitelist — белый список\n"
+    "/promote2 @user — L2 (только владелец)\n"
+    "/removepromote2 @user — убрать L2 (только владелец)\n\n"
+    "*Модерация:*\n"
+    "/warn @user reason — предупреждение\n"
+    "/mute @user [15m|1h|1d] reason — мут\n"
+    "/kick @user reason — выдворить\n"
+    "/ban @user reason — изгнать (нельзя на админа)\n\n"
+    "*Правила и логи:*\n"
+    "/rules — правила\n"
+    "/logs [type] [limit] — логи\n\n"
+    "*Ручные заявки:*\n"
+    "/approve user_id — одобрить\n"
+    "/reject user_id [reason] — отклонить\n\n"
+    "*Сброс:*\n"
+    "/reset — очистить всё (только владелец)"
+)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: types.Message, db, config):
+    """Эфемерный список команд для админов."""
+    if not await _is_admin(message.from_user.id, db):
+        return await message.answer("⛔ У вас нет прав для этой команды")
+
+    # Эфемерное сообщение — видно только админу
+    await message.answer(HELP_TEXT, parse_mode="Markdown", show_alert=False)
+
+
+# ============================================================
+# /editrules — РЕДАКТИРОВАНИЕ ПРАВИЛ (ТОЛЬКО ВЛАДЕЛЕЦ)
+# ============================================================
+
+EDIT_RULES_HELP = (
+    "✏️ Редактирование правил:\n\n"
+    "1. Нажмите «Редактировать правила»\n"
+    "2. Отправьте новый текст правил\n"
+    "3. Нажмите «Сохранить» для сохранения\n"
+    "4. Нажмите «Отмена» для выхода"
+)
+
+
+@router.message(Command("editrules"))
+async def cmd_editrules(message: types.Message, bot: types.Bot, db, config):
+    """Открыть редактор правил для владельца чата."""
+    # Только владелец
+    is_creator = await _is_creator(message.from_user.id, message.chat.id, bot)
+    if not is_creator:
+        return await message.answer("⛔ Эта команда доступна только владельцу чата")
+
+    # Сохраняем состояние
+    editing_users[message.from_user.id] = {
+        "chat_id": message.chat.id,
+        "state": "waiting_text",
+    }
+
+    # Получаем текущие правила
+    current_rules = await db.get_rules()
+
+    # Клавиатура редактирования
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Сохранить правила"), KeyboardButton(text="Отмена")],
+        ],
+        resize_keyboard=True
+    )
+
+    await message.answer(
+        f"✏️ *Редактирование правил*\n\n"
+        f"Текущие правила:\n\n"
+        f"{current_rules}\n\n"
+        f"Отправьте новый текст правил или нажмите «Отмена».",
+        parse_mode="Markdown",
+        reply_markup=keyboard
+    )
+
+
+@router.message(F.text, lambda m, db, config: m.from_user.id in editing_users and editing_users[m.from_user.id].get("state") == "waiting_text")
+async def handle_editrules_text(message: types.Message, db, config):
+    """Обработка текста при редактировании правил."""
+    user_id = message.from_user.id
+    edit_state = editing_users.get(user_id)
+
+    if not edit_state:
+        return
+
+    text = message.text.strip()
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Сохранить правила"), KeyboardButton(text="Отмена")],
+        ],
+        resize_keyboard=True
+    )
+
+    if text == "Отмена":
+        del editing_users[user_id]
+        await message.answer("❌ Редактирование отменено.")
+        return
+
+    # Сохраняем временный текст
+    editing_users[user_id]["pending_text"] = text
+    editing_users[user_id]["state"] = "waiting_confirm"
+
+    # Клавиатура подтверждения
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="✓ Сохранить"), KeyboardButton(text="✕ Отмена")],
+        ],
+        resize_keyboard=True
+    )
+
+    preview = text[:500] + ("..." if len(text) > 500 else "")
+    await message.answer(
+        f"👁️ *Предпросмотр новых правил:*\n\n"
+        f"`{preview}`\n\n"
+        f"Нажмите «✓ Сохранить» для сохранения или «✕ Отмена».",
+        parse_mode="Markdown",
+        reply_markup=keyboard
+    )
+
+
+@router.message(F.text, lambda m, db, config: m.from_user.id in editing_users and editing_users[m.from_user.id].get("state") == "waiting_confirm")
+async def handle_editrules_confirm(message: types.Message, db, config):
+    """Подтверждение сохранения правил."""
+    user_id = message.from_user.id
+    edit_state = editing_users.get(user_id)
+
+    if not edit_state:
+        return
+
+    if message.text in ("✓ Сохранить", "Сохранить правила"):
+        new_text = edit_state.get("pending_text", "")
+        await db.set_rules(new_text)
+        del editing_users[user_id]
+        await message.answer("✅ Правила обновлены!")
+        logger.info("Правила обновлены пользователем %s", user_id)
+
+    elif message.text in ("✕ Отмена", "Отмена"):
+        del editing_users[user_id]
+        await message.answer("❌ Редактирование отменено.")
 
 
 async def _is_admin(user_id: int, db) -> bool:

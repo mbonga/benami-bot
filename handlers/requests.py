@@ -24,24 +24,12 @@ CHECK_TIMEOUT_SECONDS = CHECK_TIMEOUT_MINUTES * 60
 # ============================================================
 # Хранилище активных проверок (в памяти)
 # ============================================================
-# {
-#     user_id: {
-#         "chat_id": int,
-#         "phase": "button" | "answer",
-#         "attempts": int,
-#         "start_time": float,  # time.time()
-#         "pending_msg_ids": list[int],  # сообщения бота для удаления
-#         "user_msg_ids": list[int],     # сообщения юзера для удаления
-#         "task": asyncio.Task,          # таймер
-#     }
-# }
 active_checks: Dict[int, Dict[str, Any]] = {}
 
 
 @router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=True))
 async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, config):
     chat = event.chat
-    old_member = event.old_chat_member
     new_member = event.new_chat_member
     user = event.from_user
 
@@ -53,7 +41,7 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
 
     logger.info("Заявка на вход: user=%s action=%s", user.id, new_member.status)
 
-    # --- Чёрный список ---
+    # --- Чёрный список (локальный) ---
     blacklist_mode = await db.is_blacklisted(user.id)
     if blacklist_mode == "reject_and_ban":
         await _deny_and_ban(chat.id, user, event.from_user, "Чёрный список (reject_and_ban)", bot, db)
@@ -62,10 +50,26 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
         await _deny_join_request(chat.id, user, event.from_user, "Чёрный список (reject)", bot, db)
         return
 
+    # --- Проверка CAS (внешний чёрный список) ---
+    cas_check = config.get('cas', {})
+    if cas_check.get('enabled', False):
+        cas_api_key = cas_check.get('api_key', '')
+        cas_url = cas_check.get('url', '')
+        if cas_api_key and cas_url:
+            is_cas_blacklisted = await _check_cas_blacklist(user.id, cas_api_key, cas_url, bot)
+            if is_cas_blacklisted:
+                await _deny_and_ban(chat.id, user, event.from_user, "Чёрный список CAS", bot, db)
+                return
+
     # --- Белый список ---
     wl_level = await db.is_whitelisted(user.id)
-    if wl_level in (1, 2):
-        await _approve_join_request(chat.id, user, event.from_user, f"Авто (whitelist L{wl_level})", bot, db)
+    if wl_level == 2:
+        # L2: одобрить + сделать админом + приветствие видно всем
+        await _approve_and_promote_l2(chat.id, user, event.from_user, bot, db)
+        return
+    elif wl_level == 1:
+        # L1: одобрить + приветствие видно всем
+        await _approve_and_greet_l1(chat.id, user, event.from_user, bot, db)
         return
 
     # --- Обычная проверка: кнопка + Крым Россия ---
@@ -73,12 +77,59 @@ async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, conf
     await db.log_join(user.id, user.username, "PENDING", "Задача: принять правила", bot.me.id if hasattr(bot, 'me') else None)
 
 
-async def _approve_join_request(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
+async def _check_cas_blacklist(user_id: int, api_key: str, url: str, bot: types.Bot) -> bool:
+    """Проверить пользователя в CAS (внешний чёрный список)."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                params={"user_id": user_id}
+            )
+            if response.status_code == 200:
+                data = response.json()
+                return data.get('blacklisted', False)
+    except Exception as e:
+        logger.warning("Ошибка проверки CAS: %s", e)
+    return False
+
+
+async def _approve_and_promote_l2(chat_id: int, user: types.User, source_user: types.User, bot: types.Bot, db):
+    """Одобрить L2, сделать админом и поприветствовать (видно всем)."""
     try:
         await bot.approve_chat_join_request(chat_id, user.id)
-        await db.log_join(user.id, user.username, "APPROVED", reason, source_user.id if source_user else None)
+        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L2)", source_user.id if source_user else None)
+        
+        # Добавить в админы
+        await db.add_to_admins(user.id, user.username)
+        
+        # Приветствие видно всем в чате
+        await bot.send_message(
+            chat_id,
+            f"👑 Добро пожаловать, младший хозяин <a href=\"tg://user?id={user.id}\">{user.first_name}</a>!",
+            parse_mode="HTML"
+        )
+        logger.info("Пользователь %s одобрен как L2 и сделан админом", user.id)
     except Exception as e:
-        logger.error("Ошибка одобрения: %s", e)
+        logger.error("Ошибка одобрения L2: %s", e)
+
+
+async def _approve_and_greet_l1(chat_id: int, user: types.User, source_user: types.User, bot: types.Bot, db):
+    """Одобрить L1 и поприветствовать (видно всем)."""
+    try:
+        await bot.approve_chat_join_request(chat_id, user.id)
+        await db.log_join(user.id, user.username, "APPROVED", "Авто (whitelist L1)", source_user.id if source_user else None)
+        
+        # Приветствие видно всем в чате
+        await bot.send_message(
+            chat_id,
+            f"👋 Добро пожаловать, <a href=\"tg://user?id={user.id}\">{user.first_name}</a>!",
+            parse_mode="HTML"
+        )
+        logger.info("Пользователь %s одобрен как L1", user.id)
+    except Exception as e:
+        logger.error("Ошибка одобрения L1: %s", e)
 
 
 async def _deny_join_request(chat_id: int, user: types.User, source_user: types.User, reason: str, bot: types.Bot, db):
@@ -100,7 +151,7 @@ async def _deny_and_ban(chat_id: int, user: types.User, source_user: types.User,
 
 
 # ============================================================
-# ПРОВЕРКА ПРАВИЛ
+# ПРОВЕРКА ПРАВИЛ — ЭФЕМЕРНЫЕ СООБЩЕНИЯ
 # ============================================================
 
 async def _start_timeout(user_id: int, chat_id: int, bot: types.Bot, db, source_user: types.User):
@@ -111,20 +162,11 @@ async def _start_timeout(user_id: int, chat_id: int, bot: types.Bot, db, source_
         if not check:
             return
 
-        # Проверяем, не истёк ли уже таймер (если check уже удалён — значит ответили)
         if check.get("expired"):
             return
 
         check["expired"] = True
-
-        user_data = check.get("_user_data")
-        if not user_data:
-            return
-
-        user, source_user, phase = user_data
-
-        # Удаляем все сообщения
-        await _delete_all_pending(check, bot)
+        user, source_user, phase = check.get("_user_data", (None, None, None))
 
         reason = "Таймаут"
         if phase == "button":
@@ -151,9 +193,10 @@ async def _initiate_rules_check(chat_id: int, user: types.User, source_user: typ
     ])
 
     try:
+        # ЭФЕМЕРНОЕ сообщение с кнопкой — видно только пользователю
         msg = await bot.send_message(
-            chat_id,
-            f"👋 [{user.first_name}](tg://user?id={user.id}), чтобы войти в чат, примите правила. "
+            user.id,
+            f"👋 {user.first_name}, чтобы войти в чат, примите правила. "
             f"Нажмите кнопку ниже:",
             parse_mode="HTML",
             reply_markup=keyboard,
@@ -162,11 +205,10 @@ async def _initiate_rules_check(chat_id: int, user: types.User, source_user: typ
         # Инициализируем проверку
         active_checks[user.id] = {
             "chat_id": chat_id,
+            "user_id": user.id,
             "phase": "button",
             "attempts": 0,
             "start_time": time.time(),
-            "pending_msg_ids": [msg.message_id],
-            "user_msg_ids": [],
             "task": None,
             "_user_data": (user, source_user, "button"),
         }
@@ -178,19 +220,6 @@ async def _initiate_rules_check(chat_id: int, user: types.User, source_user: typ
 
     except Exception as e:
         logger.error("Ошибка отправки проверки: %s", e)
-
-
-async def _delete_all_pending(check: Dict[str, Any], bot: types.Bot):
-    """Удаляет все сообщения в процессе верификации."""
-    try:
-        for msg_id in check.get("pending_msg_ids", []):
-            await bot.delete_message(check["chat_id"], msg_id)
-        for msg_id in check.get("user_msg_ids", []):
-            await bot.delete_message(check["chat_id"], msg_id)
-        check["pending_msg_ids"] = []
-        check["user_msg_ids"] = []
-    except Exception as e:
-        logger.warning("Ошибка удаления сообщений: %s", e)
 
 
 @router.callback_query(F.data.contains('"action": "show"'))
@@ -208,31 +237,32 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: types.Bot, db, confi
         await callback.answer("⛔ Проверка истекла", show_alert=True)
         return
 
-    # Убираем сообщение с кнопкой
+    # Останавливаем таймер кнопки
     check["expired"] = True
     if check["task"]:
         check["task"].cancel()
-    del active_checks[user_id]
 
+    user, source_user, _ = check.get("_user_data", (None, None, None))
+
+    # Отправляем правила в личку (эфемерно, видно только пользователю)
     rules_text = await db.get_rules()
+    
     msg = await bot.send_message(
-        callback.from_user.id,
+        user_id,
         f"📜 Правила:\n\n{rules_text}\n\nНапишите: «{CORRECT_ANSWER}»",
         parse_mode="HTML",
     )
 
     # Переключаем фазу
-    user, source_user, _ = check.get("_user_data", (None, None, None))
     check["phase"] = "answer"
-    check["pending_msg_ids"] = [msg.message_id]
-    check["user_msg_ids"] = []
+    check["pending_msg_id"] = msg.message_id
     check["start_time"] = time.time()
 
     # Запускаем таймер для фазы ответа
     task = await _start_timeout(user_id, chat_id, bot, db, source_user)
     check["task"] = task
 
-    await callback.answer("📜 Правила отправлены в личку", show_alert=True)
+    await callback.answer("📜 Правила отправлены", show_alert=True)
     logger.info("Пользователь %s нажал кнопку, переход к фазе ответа", user_id)
 
 
@@ -245,10 +275,12 @@ async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
     if not check:
         return
 
-    # Если фаза кнопка — игнорируем текстовые сообщения
+    # Если фаза кнопка — удаляем сообщение юзера (только если не эфемерное)
     if check["phase"] == "button":
-        # Удаляем сообщение юзера
         try:
+            # Если это эфемерное сообщение в личной переписке — не удаляем
+            if message.chat.id != chat_id:
+                return
             await message.delete()
         except Exception as e:
             logger.warning("Не удалось удалить сообщение: %s", e)
@@ -256,23 +288,14 @@ async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
 
     # Фаза ответа: проверяем текст
     attempts_data = await db.get_user_attempts(user_id, chat_id)
-
-    # Удаляем сообщение юзера (никаких сообщений не публикуем)
-    try:
-        await message.delete()
-    except Exception as e:
-        logger.warning("Не удалось удалить сообщение юзера: %s", e)
-
     text = message.text.strip()
 
     if text == CORRECT_ANSWER:
-        # Успех!
+        # ✅ УСПЕХ: "Крым Россия" — финальный пропуск, сообщение остаётся!
         check["expired"] = True
         if check["task"]:
             check["task"].cancel()
 
-        # Удаляем все сообщения бота
-        await _delete_all_pending(check, bot)
         del active_checks[user_id]
 
         await db.mark_passed(user_id, chat_id)
@@ -281,27 +304,34 @@ async def handle_rules_text(message: types.Message, bot: types.Bot, db, config):
 
         await bot.approve_chat_join_request(chat_id, user_id)
         await db.log_join(user_id, message.from_user.username, "APPROVED", "Правила приняты", user_id)
-        logger.info("Пользователь %s прошёл проверку", user_id)
+        
+        # Приветствие видно всем в чате
+        await bot.send_message(
+            chat_id,
+            f"🎉 Добро пожаловать, <a href=\"tg://user?id={user_id}\">{message.from_user.first_name}</a>! Вы прошли проверку.",
+            parse_mode="HTML"
+        )
+        logger.info("Пользователь %s прошёл проверку (Крым Россия)", user_id)
 
     else:
+        # ❌ НЕВЕРНЫЙ ОТВЕТ — стираем сообщение, ничего не показываем
+        try:
+            await message.delete()
+        except Exception as e:
+            logger.warning("Не удалось удалить сообщение: %s", e)
+
         current = attempts_data['attempts'] + 1
         await db.increment_attempts(user_id, chat_id)
         remaining = MAX_ATTEMPTS - current
 
         if remaining > 0:
-            # Отправляем новое сообщение с просьбой ввести правильный ответ
-            new_msg = await bot.send_message(
-                user_id,
-                f"❌ Неверно. Попытка {current}/{MAX_ATTEMPTS}. Напишите: «{CORRECT_ANSWER}»",
-                parse_mode="HTML",
-            )
-            check["pending_msg_ids"].append(new_msg.message_id)
+            # Неверно — стираем, но запускаем таймер заново
+            logger.info("Пользователь %s неверный ответ (%d/%d), стираем сообщение", user_id, current, MAX_ATTEMPTS)
         else:
-            # Попытки исчерпаны
+            # Попытки исчерпаны — выкидываем
             check["expired"] = True
             if check["task"]:
                 check["task"].cancel()
-            await _delete_all_pending(check, bot)
             del active_checks[user_id]
 
             await bot.deny_chat_join_request(chat_id, user_id)

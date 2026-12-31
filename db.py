@@ -179,13 +179,26 @@ class Database:
             )
         conn.commit()
 
-    async def needs_sync(self) -> bool:
-        """Нужно ли обновить список админов?"""
+    async def add_to_admins(self, user_id: int, username: Optional[str] = None):
+        """Добавить пользователя в админы (если ещё нет)."""
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        # Проверяем, есть ли уже
+        existing = conn.execute('SELECT 1 FROM admins WHERE user_id = ?', (user_id,)).fetchone()
+        if not existing:
+            conn.execute(
+                'INSERT INTO admins (user_id, username, synced_at) VALUES (?, ?, ?)',
+                (user_id, username, now)
+            )
+            conn.commit()
+
+    async def needs_sync(self, bot, chat_id: int) -> bool:
+        """Нужно ли обновить список админов для этого чата?"""
         conn = self._get_conn()
         cursor = conn.execute('SELECT synced_at FROM admins ORDER BY synced_at DESC LIMIT 1')
         row = cursor.fetchone()
         if not row:
-            return True  # Нет админов — нужно синхронизировать
+            return True
         try:
             synced = datetime.fromisoformat(row['synced_at'])
             if synced.tzinfo is None:
