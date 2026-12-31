@@ -4,15 +4,14 @@ import logging
 from typing import Optional
 
 from aiogram import F, Router, types
-from aiogram.exceptions import TelegramRetryError
-from aiogram.filters import ChatMemberUpdatedFilter
+from aiogram.filters import ChatMemberUpdatedFilter, Command, CommandObject
 from aiogram.types import ChatMemberUpdated
 
 router = Router()
 logger = logging.getLogger(__name__)
 
 
-@router.my_chat_member(ChatMemberUpdatedFilter())
+@router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=True))
 async def chat_member_handler(event: ChatMemberUpdated, bot: types.Bot, db, config):
     """Обработка заявок на вход в чат."""
     chat = event.chat

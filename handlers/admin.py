@@ -7,10 +7,6 @@ from typing import Optional
 
 from aiogram import F, Router, types
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile
-from aiogram.utils.chat_member import ChatMemberAdministrator, ChatMemberCreator
-
-from config import load_config
 
 router = Router()
 logger = logging.getLogger(__name__)
