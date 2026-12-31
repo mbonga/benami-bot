@@ -1,11 +1,13 @@
 """Offline dialog tests: real aiogram updates, real SQLite, no Telegram credentials."""
 
+import asyncio
 import itertools
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
@@ -13,6 +15,7 @@ from aiogram.client.session.base import BaseSession
 
 from db import Database
 from handlers import register_handlers
+from handlers.cleanup import cancel_rule_cleanups
 
 
 A, B = -1000000000111, -1000000000222
@@ -94,7 +97,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.seq = itertools.count(1)
 
     async def asyncTearDown(self):
-        self.assertEqual(self.api.unexpected, [])  # A handler may have caught the exception.
+        try:
+            self.assertEqual(self.api.unexpected, [])  # A handler may have caught the exception.
+        finally:
+            await cancel_rule_cleanups()
 
     async def feed(self, **event):
         update = types.Update(update_id=next(self.seq), **event)
@@ -134,6 +140,17 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(private.lower(), 'чат|групп')
         self.assertNotIn(RULE_A, private)
         self.assertNotIn(RULE_B, private)
+
+    async def test_group_rules_message_is_deleted_after_delay(self):
+        await self.db.set_rules(RULE_A, chat_id=A)
+        with patch('handlers.cleanup.RULES_DELETE_DELAY', 0.05):
+            await self.say('/rules', A, GUEST)
+            sent, = [m for m in self.api.sent if m.chat.id == A and RULE_A in (m.text or '')]
+            deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+            self.assertNotIn((A, sent.message_id), deleted)
+            await asyncio.sleep(0.2)
+            deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+            self.assertIn((A, sent.message_id), deleted)
 
     async def test_private_list_commands_never_disclose_group_records(self):
         await self.db.set_admins([(OWNER, 'owner')], A)

@@ -11,6 +11,7 @@ from aiogram import Bot, Dispatcher
 from config import load_config
 from db import Database
 from handlers import register_handlers
+from handlers.cleanup import cancel_rule_cleanups
 from handlers.requests import close_checks
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
@@ -59,6 +60,7 @@ async def main():
                 with suppress(asyncio.CancelledError):
                     await worker
                 await close_checks(bot)
+                await cancel_rule_cleanups()
         finally:
             await db.close()
 

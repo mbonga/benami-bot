@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 
 from .access import is_guard
+from .cleanup import delete_later
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -198,14 +199,15 @@ async def cmd_kick(message: types.Message, command: CommandObject, bot: Bot, db,
 
 
 @router.message(Command("rules"))
-async def cmd_rules(message: types.Message, db, config):
+async def cmd_rules(message: types.Message, bot: Bot, db, config):
     if not _managed(message, config):
         return await message.answer("Отправь /rules в группе, которую я охраняю. Там я покажу её действующие правила.", parse_mode=None)
     rules = await db.get_rules(message.chat.id)
     if not rules.strip():
         return await message.answer("Свиток пока пуст. Спроси о правилах у хозяина двора.", parse_mode=None)
     for start in range(0, len(rules), 4096):
-        await message.answer(rules[start:start + 4096], parse_mode=None)
+        sent = await message.answer(rules[start:start + 4096], parse_mode=None)
+        delete_later(bot, message.chat.id, sent.message_id)
 
 
 class _RollingLimit:

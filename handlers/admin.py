@@ -10,6 +10,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 from .access import is_guard
+from .cleanup import delete_later
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -408,7 +409,8 @@ async def cmd_editrules(message: types.Message, bot: Bot, db, config):
         return
     current = await db.get_rules(message.chat.id)
     if current:
-        await _say(message, current)
+        sent = await _say(message, current)
+        delete_later(bot, message.chat.id, sent.message_id)
     await _editor_reply(message, "Выше — нынешние правила. Пришли новый текст одним сообщением или нажми «Отмена»." if current
                         else "Правила ещё не записаны. Пришли текст одним сообщением или нажми «Отмена».", CANCEL)
     editing_users[_key(message)] = None
