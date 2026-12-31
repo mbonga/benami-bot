@@ -375,6 +375,35 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
         self.assertIn((A, blocked.message_id), deleted)
 
+    async def test_domain_whitelist_is_isolated_between_chats(self):
+        self.config['moderation'] = {'links': {'allow': False}}
+        await self.say('/allowlink example.com', A, OWNER)
+        await self.say('/allowlink other.org', B, OWNER)
+        self.assertEqual(await self.db.get_allowed_domains(A), ['example.com'])
+        self.assertEqual(await self.db.get_allowed_domains(B), ['other.org'])
+
+        allowed_a = self.message('https://example.com/a', A, GUEST)
+        blocked_a = self.message('https://other.org/a', A, GUEST)
+        allowed_b = self.message('https://other.org/b', B, GUEST)
+        blocked_b = self.message('https://example.com/b', B, GUEST)
+        for msg in (allowed_a, blocked_a, allowed_b, blocked_b):
+            await self.feed(message=msg)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertNotIn((A, allowed_a.message_id), deleted)
+        self.assertIn((A, blocked_a.message_id), deleted)
+        self.assertNotIn((B, allowed_b.message_id), deleted)
+        self.assertIn((B, blocked_b.message_id), deleted)
+
+        list_a = await self.say('/linkdomains', A, OWNER)
+        self.assertIn('example.com', list_a)
+        self.assertNotIn('other.org', list_a)
+        list_b = await self.say('/linkdomains', B, OWNER)
+        self.assertIn('other.org', list_b)
+        self.assertNotIn('example.com', list_b)
+        await self.say('/unallowlink example.com', A, OWNER)
+        self.assertEqual(await self.db.get_allowed_domains(A), [])
+        self.assertEqual(await self.db.get_allowed_domains(B), ['other.org'])
+
     async def test_automatic_channel_post_is_unpinned(self):
         channel = types.Chat(id=-1001505567651, type='channel', title='Кольцо Соломона', username='aj_times')
         msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), sender_chat=channel,
