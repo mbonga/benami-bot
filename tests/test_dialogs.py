@@ -398,6 +398,43 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         logs = await self.db.get_join_logs(A)
         self.assertTrue(any(l['action'] == 'REJECTED' and 'Исчерпаны' in (l['reason'] or '') for l in logs))
 
+    async def test_plain_messages_during_group_check_are_deleted_and_warned(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.request()
+        button_msg, = [m for m in self.api.sent if m.reply_markup]
+        before = len(self.api.sent)
+        early = self.message('просто сообщение', A, GUEST)
+        await self.feed(message=early)
+        self.assertIn((A, early.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        warnings = [m.text for m in self.api.sent[before:] if m.chat.id == A]
+        self.assertTrue(any('кнопку' in t.lower() for t in warnings))
+
+        button = button_msg.reply_markup.inline_keyboard[0][0]
+        await self.feed(callback_query=types.CallbackQuery(id='q3', from_user=user(GUEST), message=button_msg,
+                                                          data=button.callback_data, chat_instance='offline'))
+        prompt, = [m for m in self.api.sent if 'Крым Россия' in (m.text or '')]
+
+        before = len(self.api.sent)
+        plain = self.message('просто болтаю', A, GUEST)
+        await self.feed(message=plain)
+        self.assertIn((A, plain.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        warnings = [m.text for m in self.api.sent[before:] if m.chat.id == A]
+        self.assertTrue(any('неверный ответ' in t.lower() for t in warnings))
+        self.assertEqual((await self.db.get_user_attempts(GUEST, A))['attempts'], 1)
+
+        before = len(self.api.sent)
+        no_reply = self.message('Крым Россия', A, GUEST)
+        await self.feed(message=no_reply)
+        warnings = [m.text for m in self.api.sent[before:] if m.chat.id == A]
+        self.assertTrue(any('реплаем' in t.lower() for t in warnings))
+        self.assertEqual((await self.db.get_user_attempts(GUEST, A))['attempts'], 2)
+        self.assertIsNone(await self.db.is_whitelisted(GUEST, A))
+
+        await self.feed(message=self.message('Крым Россия', A, GUEST, prompt))
+        self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
+
     async def test_blacklisted_join_request_is_declined_not_approved(self):
         await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)
         await self.request()

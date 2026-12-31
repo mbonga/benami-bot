@@ -323,44 +323,64 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
                 check.messages.remove(check.button_id)
 
 
-def _matches_reply(check: Check, message: types.Message):
-    return (check.phase == "answer" and message.chat.id == check.chat_id
-            and message.from_user is not None and message.from_user.id == check.user.id
-            and message.reply_to_message is not None
-            and message.reply_to_message.message_id == check.prompt_id)
+async def _warn(check: Check, bot: Bot, text: str):
+    try:
+        await bot.send_message(check.chat_id, f"{_mention(check.user)}, {text}", parse_mode="HTML")
+    except TelegramAPIError:
+        logger.info("Не удалось предупредить %s", check.user.id)
 
 
-class CheckReply(Filter):
-    """Только ответ на вопрос стражи в группе от проверяемого участника."""
+class CheckMessage(Filter):
+    """Любое не-команда сообщение пользователя, пока идёт его проверка в чате."""
 
     async def __call__(self, message: types.Message):
         if (message.chat.type not in GROUP_TYPES or not message.from_user
-                or message.from_user.is_bot or not message.reply_to_message
-                or not message.text or message.text.startswith("/")):
+                or message.from_user.is_bot):
+            return False
+        if message.text and message.text.startswith("/"):
             return False
         check = active_checks.get((message.chat.id, message.from_user.id))
-        if check and check.phase == "answer" and _matches_reply(check, message):
+        if check and check.phase in {"button", "answer"}:
             return {"check_key": check.key}
         return False
 
 
-@router.message(CheckReply())
-async def handle_rules_text(message: types.Message, bot: Bot, db, check_key: tuple[int, int]):
+@router.message(CheckMessage())
+async def handle_check_message(message: types.Message, bot: Bot, db, check_key: tuple[int, int]):
     async with _lock(check_key):
         check = active_checks.get(check_key)
-        if not check or not _matches_reply(check, message):
+        if not check:
             return  # Таймер или новая заявка успели взять замок раньше нас.
-        correct = message.text.strip() == CORRECT_ANSWER
-        if not correct:
-            await _remove_message(bot, check.chat_id, message.message_id)
         if asyncio.get_running_loop().time() >= check.deadline:
+            await _remove_message(bot, check.chat_id, message.message_id)
             await _expire(check, bot, db)
             return
+
+        is_reply = (message.reply_to_message is not None
+                    and message.reply_to_message.message_id == check.prompt_id)
+        text = (message.text or "").strip()
+        correct = check.phase == "answer" and text == CORRECT_ANSWER and is_reply
+
+        if check.phase == "button":
+            await _remove_message(bot, check.chat_id, message.message_id)
+            await _warn(check, bot, "Сначала нажми кнопку «Открыть правила» под сообщением стражи.")
+            return
+
         if not correct:
+            await _remove_message(bot, check.chat_id, message.message_id)
             await db.increment_attempts(check.user.id, chat_id=check.chat_id)
             check.attempts += 1
-            if check.attempts >= MAX_ATTEMPTS:
+            remaining = MAX_ATTEMPTS - check.attempts
+            if remaining <= 0:
                 await _fail_check(check, bot, db, f"Исчерпаны попытки ({MAX_ATTEMPTS})")
+                return
+            if text == CORRECT_ANSWER:
+                warning = ("Это верная фраза, но ответить нужно именно на сообщение с вопросом — "
+                           f"реплаем. Осталось попыток: {remaining}.")
+            else:
+                warning = (f"Это неверный ответ. Ответь на сообщение с вопросом фразой «{CORRECT_ANSWER}». "
+                           f"Осталось попыток: {remaining}.")
+            await _warn(check, bot, warning)
             return
 
         user = message.from_user
