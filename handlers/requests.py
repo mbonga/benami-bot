@@ -1,4 +1,4 @@
-"""Заявки в чаты Соломона. Незавершённые проверки живут в одном процессе."""
+"""Заявки в чаты Соломона. Проверка проходит в самой группе, в памяти процесса."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from aiogram import Bot, F, Router, types
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Filter
 
+from .cleanup import delete_later
+
 logger = logging.getLogger(__name__)
 router = Router()
 
@@ -22,13 +24,13 @@ CORRECT_ANSWER = "Крым Россия"
 CHECK_TIMEOUT_MINUTES = 10
 CHECK_TIMEOUT_SECONDS = CHECK_TIMEOUT_MINUTES * 60
 BUTTON = "benami:rules:"
-CLOSED = "Эта кнопка уже не действует. Если заявка всё ещё ждёт решения, отзови её и подай новую."
+CLOSED = "Эта проверка уже закрыта."
+GROUP_TYPES = {"group", "supergroup"}
 
 
 @dataclass(eq=False)
 class Check:
-    chat_id: int             # Группа, в которую просят вступить (БД и решения).
-    dm_id: int               # ChatJoinRequest.user_chat_id, только для лички.
+    chat_id: int
     user: types.User
     title: str
     phase: str = "button"
@@ -52,6 +54,10 @@ _locks: WeakValueDictionary = WeakValueDictionary()
 
 def _lock(key):
     return _locks.setdefault(key, asyncio.Lock())
+
+
+def _mention(user: types.User) -> str:
+    return f'<a href="tg://user?id={user.id}">{escape(user.first_name)}</a>'
 
 
 async def _check_cas_blacklist(user_id: int, api_key: str, url: str) -> bool | None:
@@ -81,6 +87,7 @@ async def _check_cas_blacklist(user_id: int, api_key: str, url: str) -> bool | N
 
 
 async def _decline(check: Check, bot: Bot, db, reason: str, *, kick: bool = False):
+    """Отклонить заявку до вступления в группу (чёрный список или CAS)."""
     await bot.decline_chat_join_request(chat_id=check.chat_id, user_id=check.user.id)
     status = "REJECTED"
     if kick:
@@ -92,7 +99,7 @@ async def _decline(check: Check, bot: Bot, db, reason: str, *, kick: bool = Fals
 
 
 async def _greet(check: Check, bot: Bot, *, guard: bool = False, telegram_admin: bool = False):
-    mention = f'<a href="tg://user?id={check.user.id}">{escape(check.user.first_name)}</a>'
+    mention = _mention(check.user)
     text = f"Добро пожаловать, {mention}!"
     if guard and telegram_admin:
         text += " Ты в страже этого чата и администратор группы: можешь удалять сообщения и ограничивать участников. Мои команды для стражи — /help."
@@ -116,12 +123,12 @@ async def _grant_l2_admin(check: Check, bot: Bot, db, user: types.User) -> bool:
     return True
 
 
-async def _remove_message(bot: Bot, dm_id: int, message_id: int) -> bool:
+async def _remove_message(bot: Bot, chat_id: int, message_id: int) -> bool:
     try:
-        await bot.delete_message(chat_id=dm_id, message_id=message_id)
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
         return True
     except Exception:
-        logger.warning("Не смог удалить сообщение проверки chat=%s message=%s", dm_id, message_id,
+        logger.warning("Не смог удалить сообщение проверки chat=%s message=%s", chat_id, message_id,
                        exc_info=True)
         return False
 
@@ -132,22 +139,37 @@ async def _discard(check: Check, bot: Bot):
         del active_checks[check.key]
     if check.task and check.task is not asyncio.current_task():
         check.task.cancel()
-    for message_id in check.messages:
-        await _remove_message(bot, check.dm_id, message_id)
+    for message_id in list(check.messages):
+        await _remove_message(bot, check.chat_id, message_id)
     check.messages.clear()
 
 
-async def _reject_check(check: Check, bot: Bot, db, reason: str, *, kick: bool = False):
+async def _fail_check(check: Check, bot: Bot, db, reason: str):
+    """Провал проверки уже принятого в группу пользователя: выдворить и записать в журнал."""
     try:
-        await _decline(check, bot, db, reason, kick=kick)
+        try:
+            await bot.ban_chat_member(check.chat_id, check.user.id)
+            await bot.unban_chat_member(check.chat_id, check.user.id, only_if_banned=True)
+        except TelegramAPIError:
+            logger.warning("Не удалось удалить %s после провала проверки", check.user.id, exc_info=True)
         await db.reset_attempts(check.user.id, chat_id=check.chat_id)
+        await db.log_join(check.user.id, check.user.username, "REJECTED", reason, bot.id, chat_id=check.chat_id)
+        try:
+            await bot.send_message(
+                check.chat_id,
+                f"{_mention(check.user)}, проверка не пройдена: {escape(reason)}. Доступ в чат закрыт.",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            logger.info("Не удалось сообщить о провале проверки %s", check.user.id)
     finally:
         await _discard(check, bot)
 
 
 async def _expire(check: Check, bot: Bot, db):
-    reason = "Не открыты правила за 10 минут" if check.phase == "button" else "Нет верного ответа за 10 минут"
-    await _reject_check(check, bot, db, reason)
+    reason = ("Кнопка не нажата за 10 минут" if check.phase == "button"
+              else "Контрольная фраза не получена за 10 минут")
+    await _fail_check(check, bot, db, reason)
 
 
 def _arm_timer(check: Check, bot: Bot, db):
@@ -172,13 +194,14 @@ def _arm_timer(check: Check, bot: Bot, db):
 async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config):
     if event.chat.id not in config.get("chats", []):
         return
-    check = Check(event.chat.id, event.user_chat_id, event.from_user, event.chat.title or str(event.chat.id))
-    user = check.user
+    chat_id = event.chat.id
+    user = event.from_user
+    check = Check(chat_id, user, event.chat.title or str(chat_id))
     async with _lock(check.key):
         old = active_checks.get(check.key)
         if old:
             await _discard(old, bot)
-        mode = await db.is_blacklisted(user.id, check.chat_id)
+        mode = await db.is_blacklisted(user.id, chat_id)
         if mode in ("reject", "reject_and_ban"):
             await _decline(check, bot, db, f"Чёрный список ({mode})", kick=mode == "reject_and_ban")
             return
@@ -186,46 +209,45 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
         if cas.get("enabled"):
             flagged = await _check_cas_blacklist(user.id, cas.get("api_key", ""), cas.get("url", ""))
             if flagged is None:
-                try:
-                    await bot.send_message(check.dm_id, f"Я пока не смог проверить заявку в «{check.title}». "
-                                           "Подай её ещё раз чуть позже.", parse_mode=None)
-                except Exception:
-                    logger.warning("Не смог предупредить о недоступности CAS: %s", check.key, exc_info=True)
                 await _decline(check, bot, db, "CAS недоступен; можно подать заявку снова")
                 return
             if flagged:
                 await _decline(check, bot, db, "Чёрный список CAS", kick=True)
                 return
-        level = await db.is_whitelisted(user.id, check.chat_id)
+        level = await db.is_whitelisted(user.id, chat_id)
         if level in (2, 1):
-            await bot.approve_chat_join_request(chat_id=check.chat_id, user_id=user.id)
+            await bot.approve_chat_join_request(chat_id=chat_id, user_id=user.id)
             await db.log_join(user.id, user.username, "APPROVED", f"Авто (whitelist L{level})",
-                              bot.id, chat_id=check.chat_id)
-            guard = level == 2 and await db.add_to_admins(user.id, user.username, chat_id=check.chat_id)
+                              bot.id, chat_id=chat_id)
+            guard = level == 2 and await db.add_to_admins(user.id, user.username, chat_id=chat_id)
             telegram_admin = guard and await _grant_l2_admin(check, bot, db, user)
             await _greet(check, bot, guard=guard, telegram_admin=telegram_admin)
             return
 
-        await db.reset_attempts(user.id, chat_id=check.chat_id)
+        # Не в чёрных и не в белых списках: сразу принимаем и запускаем проверку в чате.
+        await bot.approve_chat_join_request(chat_id=chat_id, user_id=user.id)
+        await db.log_join(user.id, user.username, "APPROVED", "Принят; проверка в чате",
+                          bot.id, chat_id=chat_id)
+        await db.reset_attempts(user.id, chat_id=chat_id)
         keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[
-            types.InlineKeyboardButton(text="Открыть правила", callback_data=f"{BUTTON}{check.chat_id}")
+            types.InlineKeyboardButton(text="Открыть правила", callback_data=f"{BUTTON}{chat_id}")
         ]])
         try:
             msg = await bot.send_message(
-                check.dm_id, f"Привет, {user.first_name}! Я Бен-Ами, начальник стражи Соломона. "
-                f"Вижу твою заявку в «{check.title}». У тебя {CHECK_TIMEOUT_MINUTES} минут, чтобы открыть правила кнопкой ниже.",
-                parse_mode=None, reply_markup=keyboard,
+                chat_id,
+                f"{_mention(user)}, я принял тебя в «{escape(check.title)}». Я Бен-Ами, начальник стражи. "
+                f"Нажми кнопку ниже, чтобы прочитать правила и пройти проверку.",
+                parse_mode="HTML", reply_markup=keyboard,
             )
-        except Exception:
-            logger.warning("Не смог отправить кнопку в личку: %s", check.key, exc_info=True)
-            await _decline(check, bot, db, "Не смог доставить проверку в личку")
+        except TelegramAPIError:
+            logger.warning("Не смог отправить кнопку проверки в чат %s пользователю %s",
+                           chat_id, user.id, exc_info=True)
+            await _fail_check(check, bot, db, "Не смог запустить проверку в чате")
             return
         check.button_id = msg.message_id
         check.messages.append(msg.message_id)
         active_checks[check.key] = check
         _arm_timer(check, bot, db)
-        await db.log_join(user.id, user.username, "PENDING", "Жду, когда откроешь правила",
-                          bot.id, chat_id=check.chat_id)
 
 
 @router.callback_query(F.data.startswith(BUTTON))
@@ -239,11 +261,11 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
     async with _lock(key):
         check = active_checks.get(key)
         origin = callback.message
-        if not check or not origin or origin.chat.id != check.dm_id:
-            await callback.answer(CLOSED, show_alert=True)
+        if not check or not origin or origin.chat.id != check.chat_id:
+            await callback.answer("Эта кнопка не для тебя или проверка уже закрыта.", show_alert=True)
             return
         if origin.message_id != check.button_id:
-            await callback.answer("Это старая кнопка. Найди моё последнее сообщение для этого чата.", show_alert=True)
+            await callback.answer(CLOSED, show_alert=True)
             return
         if asyncio.get_running_loop().time() >= check.deadline:
             try:
@@ -252,51 +274,56 @@ async def cb_show_rules(callback: types.CallbackQuery, bot: Bot, db):
                 await _expire(check, bot, db)
             return
         if check.phase != "button":
-            await callback.answer("Правила уже у тебя. Ответь на сообщение с ними.")
+            await callback.answer("Правила уже отправлены. Ответь на сообщение с вопросом.", show_alert=True)
             return
         await callback.answer()
         rules = await db.get_rules(check.chat_id)
-        question = (f"Если согласен, выбери «Ответить» у этого сообщения и напиши: {CORRECT_ANSWER}\n"
-                    f"Без кавычек. У тебя {CHECK_TIMEOUT_MINUTES} минут и {MAX_ATTEMPTS} попытки. "
-                    "Если ошибёшься, ответь на это же сообщение ещё раз.")
-        body = f"Правила чата «{check.title}»:\n\n{rules}\n\n"
-        # Длинные правила не ломают лимит Telegram. Вопрос целиком в последней части.
+        mention = _mention(check.user)
         try:
-            while len(body) + len(question) > 2000:
-                msg = await bot.send_message(check.dm_id, body[:2000], parse_mode=None)
-                check.messages.append(msg.message_id)
-                body = body[2000:]
-            msg = await bot.send_message(check.dm_id, body + question, parse_mode=None,
-                                         reply_markup=types.ForceReply(force_reply=True))
-        except Exception:
-            # Временное окно для первой переписки в Telegram короче нашего таймера.
-            logger.warning("Не смог доставить правила: %s", key, exc_info=True)
-            await _reject_check(check, bot, db, "Не смог доставить правила в личку")
+            # Правила в группе: каждое сообщение удаляется через 5 минут.
+            for start in range(0, len(rules), 2000):
+                chunk = await bot.send_message(check.chat_id, rules[start:start + 2000], parse_mode=None)
+                delete_later(bot, check.chat_id, chunk.message_id)
+            question = (
+                f"{mention}, прочти правила выше. Чтобы пройти проверку, ответь на это сообщение фразой: "
+                f"{CORRECT_ANSWER}\nБез кавычек. У тебя {CHECK_TIMEOUT_MINUTES} минут и {MAX_ATTEMPTS} попытки. "
+                "Если ошибёшься, ответь на это сообщение ещё раз."
+            )
+            prompt = await bot.send_message(
+                check.chat_id, question, parse_mode="HTML",
+                reply_markup=types.ForceReply(force_reply=True),
+            )
+        except TelegramAPIError:
+            logger.warning("Не смог отправить правила в чат: %s", key, exc_info=True)
+            await _fail_check(check, bot, db, "Не смог отправить правила в чат")
             return
-        check.messages.append(msg.message_id)
-        check.prompt_id = msg.message_id
+        check.messages.append(prompt.message_id)
+        check.prompt_id = prompt.message_id
         check.phase = "answer"
         _arm_timer(check, bot, db)
-        if await _remove_message(bot, check.dm_id, check.button_id):
-            check.messages.remove(check.button_id)
+        if await _remove_message(bot, check.chat_id, check.button_id):
+            if check.button_id in check.messages:
+                check.messages.remove(check.button_id)
 
 
 def _matches_reply(check: Check, message: types.Message):
-    reference = check.prompt_id if check.phase == "answer" else check.button_id
-    return (message.chat.id == check.dm_id and message.from_user.id == check.user.id
-            and message.reply_to_message.message_id == reference)
+    return (check.phase == "answer" and message.chat.id == check.chat_id
+            and message.from_user is not None and message.from_user.id == check.user.id
+            and message.reply_to_message is not None
+            and message.reply_to_message.message_id == check.prompt_id)
 
 
 class CheckReply(Filter):
-    """Только ответ конкретному сообщению стражи в личке, не команды и не весь текст."""
+    """Только ответ на вопрос стражи в группе от проверяемого участника."""
 
     async def __call__(self, message: types.Message):
-        if (message.chat.type != "private" or not message.from_user or not message.reply_to_message
-                or (message.text or "").startswith("/")):
+        if (message.chat.type not in GROUP_TYPES or not message.from_user
+                or message.from_user.is_bot or not message.reply_to_message
+                or not message.text or message.text.startswith("/")):
             return False
-        for check in active_checks.values():
-            if _matches_reply(check, message):
-                return {"check_key": check.key}
+        check = active_checks.get((message.chat.id, message.from_user.id))
+        if check and check.phase == "answer" and _matches_reply(check, message):
+            return {"check_key": check.key}
         return False
 
 
@@ -306,28 +333,25 @@ async def handle_rules_text(message: types.Message, bot: Bot, db, check_key: tup
         check = active_checks.get(check_key)
         if not check or not _matches_reply(check, message):
             return  # Таймер или новая заявка успели взять замок раньше нас.
-        correct = check.phase == "answer" and message.text == CORRECT_ANSWER
-        if not correct and not await _remove_message(bot, check.dm_id, message.message_id):
-            check.messages.append(message.message_id)  # Ещё одна попытка очистки при завершении.
+        correct = message.text.strip() == CORRECT_ANSWER
+        if not correct:
+            await _remove_message(bot, check.chat_id, message.message_id)
         if asyncio.get_running_loop().time() >= check.deadline:
             await _expire(check, bot, db)
-            return
-        if check.phase == "button":
             return
         if not correct:
             await db.increment_attempts(check.user.id, chat_id=check.chat_id)
             check.attempts += 1
             if check.attempts >= MAX_ATTEMPTS:
-                await _reject_check(check, bot, db, f"Исчерпаны попытки ({MAX_ATTEMPTS})")
+                await _fail_check(check, bot, db, f"Исчерпаны попытки ({MAX_ATTEMPTS})")
             return
 
         user = message.from_user
-        # Пока гость читал правила, стража могла запретить ему вход.
+        # Пока гость проходил проверку, стража могла запретить ему вход.
         mode = await db.is_blacklisted(user.id, check.chat_id)
         if mode in ("reject", "reject_and_ban"):
-            await _reject_check(check, bot, db, f"Чёрный список ({mode})", kick=mode == "reject_and_ban")
+            await _fail_check(check, bot, db, f"Чёрный список ({mode})")
             return
-        await bot.approve_chat_join_request(chat_id=check.chat_id, user_id=user.id)
         telegram_admin = False
         try:
             await db.mark_passed(user.id, chat_id=check.chat_id)
@@ -344,7 +368,7 @@ async def handle_rules_text(message: types.Message, bot: Bot, db, check_key: tup
 
 
 async def close_checks(bot: Bot):
-    """Остановить таймеры и убрать проверочные сообщения, не решая заявки при выходе."""
+    """Остановить таймеры и убрать проверочные сообщения, не выдворяя принятых участников."""
     async def close(check):
         async with _lock(check.key):
             if active_checks.get(check.key) is check:

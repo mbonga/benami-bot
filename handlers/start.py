@@ -12,7 +12,7 @@ INTRO = "🛡️ Я Бен-Ами, начальник стражи царя Со
 async def cmd_start(message: types.Message, db, config):
     if message.chat.type == 'private':
         text = ("Хочешь войти? Открой приглашение в группу и подай заявку. "
-                "Если понадобится проверка, я напишу сюда.")
+                "Если понадобится проверка, я проведу её в самой группе: кнопка, затем контрольная фраза.")
     elif message.chat.id not in config.get('chats', []):
         return
     elif message.from_user and await db.is_admin(message.from_user.id, message.chat.id):

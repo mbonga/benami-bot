@@ -62,7 +62,8 @@ class LocalSession(BaseSession):
         if name == 'getChatMember':
             return self.staff.get((method.chat_id, method.user_id)) or types.ChatMemberMember(user=user(method.user_id))
         if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
-                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember'}:
+                    'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember',
+                    'banChatMember', 'unbanChatMember'}:
             return True
         self.unexpected.append(name)
         raise AssertionError(f'Unexpected Telegram method: {name}')
@@ -347,37 +348,62 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             stored = json.loads((Path(tmp) / 'discovered_chats.json').read_text(encoding='utf-8'))
             self.assertEqual(stored, [A])
 
-    async def test_two_phase_join_uses_dm_for_check_and_group_for_approval(self):
+    async def test_join_approved_then_two_phase_check_in_group(self):
         from handlers.requests import close_checks
         self.addAsyncCleanup(close_checks, self.bot)  # Also cancel timers if an assertion fails.
         await self.db.set_rules(RULE_A, chat_id=A)
         await self.db.set_rules(RULE_B, chat_id=B)
         await self.request()
+        self.assertEqual(self.approvals(), [(A, GUEST)])
         button_msg, = [m for m in self.api.sent if m.reply_markup]
-        self.assertEqual(button_msg.chat.id, DM)
+        self.assertEqual(button_msg.chat.id, A)
+        self.assertFalse(any(m.chat.id == DM for m in self.api.sent))
         button = button_msg.reply_markup.inline_keyboard[0][0]
         self.assertTrue(button.callback_data)
-        self.assertEqual(self.approvals(), [])
         await self.feed(callback_query=types.CallbackQuery(id='q', from_user=user(GUEST), message=button_msg,
                                                           data=button.callback_data, chat_instance='offline'))
         prompt, = [m for m in self.api.sent if 'Крым Россия' in (m.text or '')]
-        self.assertEqual(prompt.chat.id, DM)
-        shown = '\n'.join(m.text for m in self.api.sent if m.chat.id == DM)
+        self.assertEqual(prompt.chat.id, A)
+        shown = '\n'.join(m.text for m in self.api.sent if m.chat.id == A)
         self.assertIn(RULE_A, shown)
         self.assertNotIn(RULE_B, shown)
-        self.assertFalse(any(m.chat.id < 0 for m in self.api.sent))
-        self.assertEqual(self.approvals(), [])
-        wrong = self.message('не тот ответ', DM, GUEST, prompt)
+        self.assertIsNone(await self.db.is_whitelisted(GUEST, A))
+        wrong = self.message('не тот ответ', A, GUEST, prompt)
         await self.feed(message=wrong)
-        self.assertIn((DM, wrong.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
-        self.assertEqual(self.approvals(), [])
-        valid = self.message('Крым Россия', DM, GUEST, prompt)
+        self.assertIn((A, wrong.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        valid = self.message('Крым Россия', A, GUEST, prompt)
         await self.feed(message=valid)
-        self.assertNotIn((DM, valid.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertNotIn((A, valid.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
         self.assertEqual(self.approvals(), [(A, GUEST)])
         self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
         self.assertIsNone(await self.db.is_whitelisted(GUEST, B))
         self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
+
+    async def test_three_wrong_answers_kick_member_after_group_check(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        await self.db.set_rules(RULE_A, chat_id=A)
+        await self.request()
+        button_msg, = [m for m in self.api.sent if m.reply_markup]
+        button = button_msg.reply_markup.inline_keyboard[0][0]
+        await self.feed(callback_query=types.CallbackQuery(id='q2', from_user=user(GUEST), message=button_msg,
+                                                          data=button.callback_data, chat_instance='offline'))
+        prompt, = [m for m in self.api.sent if 'Крым Россия' in (m.text or '')]
+        for _ in range(3):
+            await self.feed(message=self.message('неверно', A, GUEST, prompt))
+        self.assertIsNone(await self.db.is_whitelisted(GUEST, A))
+        bans = self.api.methods('banChatMember')
+        self.assertEqual((bans[0].chat_id, bans[0].user_id), (A, GUEST))
+        logs = await self.db.get_join_logs(A)
+        self.assertTrue(any(l['action'] == 'REJECTED' and 'Исчерпаны' in (l['reason'] or '') for l in logs))
+
+    async def test_blacklisted_join_request_is_declined_not_approved(self):
+        await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)
+        await self.request()
+        self.assertEqual(self.approvals(), [])
+        declines = self.api.methods('declineChatJoinRequest')
+        self.assertEqual((declines[0].chat_id, declines[0].user_id), (A, GUEST))
+        self.assertFalse(any(m.chat.id == GUEST for m in self.api.sent))
 
 
 if __name__ == '__main__':
