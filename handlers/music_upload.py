@@ -53,6 +53,17 @@ def _safe_filename(media, is_audio: bool) -> str | None:
     return None
 
 
+def _count_tracks(directory: Path) -> int:
+    try:
+        return sum(
+            1 for path in directory.iterdir()
+            if path.is_file() and not path.name.startswith(".")
+            and path.suffix.lower() in AUDIO_SUFFIXES
+        )
+    except OSError:
+        return 0
+
+
 @router.message(F.chat.type == "private")
 async def handle_private_music(message: types.Message, bot: Bot, config):
     user = message.from_user
@@ -87,4 +98,9 @@ async def handle_private_music(message: types.Message, bot: Bot, config):
             pass
         await message.answer("Не смог сохранить файл — попробуй ещё раз.")
         return
-    await message.answer(f"✅ Сохранил «{filename}» в папку «{mark}».")
+    morning_count = _count_tracks(settings["morning_music_dir"])
+    night_count = _count_tracks(settings["night_music_dir"])
+    await message.answer(
+        f"✅ Трек «{filename}» принят и сохранён в папку «{mark}». "
+        f"Файлов в папках: утро — {morning_count}, вечер — {night_count}."
+    )

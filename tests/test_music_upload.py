@@ -52,8 +52,23 @@ class MusicUploadTests(unittest.IsolatedAsyncioTestCase):
         path = self.morning / 'song.mp3'
         self.assertTrue(path.exists())
         self.assertEqual(path.read_bytes(), b'audio:a1')
-        self.assertIn('Сохранил', msg.answers[-1])
+        self.assertIn('принят', msg.answers[-1])
         self.assertIn('утро', msg.answers[-1])
+        self.assertIn('утро — 1', msg.answers[-1])
+        self.assertIn('вечер — 0', msg.answers[-1])
+
+    async def test_response_reports_new_counts_in_both_directories(self):
+        self.morning.mkdir(parents=True)
+        self.night.mkdir(parents=True)
+        (self.morning / 'one.mp3').write_bytes(b'1')
+        (self.morning / 'two.ogg').write_bytes(b'2')
+        (self.night / 'existing.m4a').write_bytes(b'3')
+        (self.morning / 'ignored.txt').write_text('not audio')
+        msg = FakeMessage(caption='утро', audio=SimpleNamespace(
+            file_id='a5', file_name='new.mp3', mime_type='audio/mpeg', file_unique_id='u7'))
+        await handle_private_music(msg, self.bot, self.config)
+        self.assertIn('утро — 3', msg.answers[-1])
+        self.assertIn('вечер — 1', msg.answers[-1])
 
     async def test_owner_evening_document_saved_to_night(self):
         msg = FakeMessage(caption='вечер', document=SimpleNamespace(
@@ -61,6 +76,8 @@ class MusicUploadTests(unittest.IsolatedAsyncioTestCase):
         await handle_private_music(msg, self.bot, self.config)
         self.assertEqual((self.night / 'song.m4a').read_bytes(), b'audio:d1')
         self.assertIn('вечер', msg.answers[-1])
+        self.assertIn('утро — 0', msg.answers[-1])
+        self.assertIn('вечер — 1', msg.answers[-1])
 
     async def test_non_owner_is_ignored(self):
         msg = FakeMessage(username='stranger', caption='утро', audio=SimpleNamespace(
