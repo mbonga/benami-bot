@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher, types
@@ -44,6 +45,13 @@ class LocalSession(BaseSession):
         self.calls = []
         self.sent = []
         self.unexpected = []
+        self.permissions = types.ChatPermissions(
+            can_send_messages=True, can_send_audios=True, can_send_documents=True,
+            can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
+            can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
+            can_add_web_page_previews=True, can_invite_users=True, can_pin_messages=True,
+            can_change_info=True,
+        )
         owner = types.ChatMemberOwner(user=user(OWNER), is_anonymous=False)
         self.staff = {(A, OWNER): owner, (B, OWNER): owner}
 
@@ -60,11 +68,17 @@ class LocalSession(BaseSession):
         if name == 'getMe':
             return user(BOT)
         if name == 'getChat':
+            if isinstance(method.chat_id, int):
+                return SimpleNamespace(id=method.chat_id, type='supergroup', title='Группа',
+                                       permissions=self.permissions)
             raise TelegramBadRequest(method=method, message='Bad Request: chat not found')
         if name == 'getChatAdministrators':
             return [member for (cid, _), member in self.staff.items() if cid == method.chat_id]
         if name == 'getChatMember':
             return self.staff.get((method.chat_id, method.user_id)) or types.ChatMemberMember(user=user(method.user_id))
+        if name == 'setChatPermissions':
+            self.permissions = method.permissions
+            return True
         if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
                     'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember',
                     'banChatMember', 'unbanChatMember'}:
@@ -204,6 +218,31 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(start + 899 <= stamp <= time.time() + 901, f'15m mute ends at {stamp}')
         log, = await self.db.get_mute_log(chat_id=A)
         self.assertEqual((log['user_id'], log['admin_id'], log['reason']), (TARGET, OWNER, reason))
+
+    async def test_lock_and_unlock_commands_change_group_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.config['schedule'] = {
+                'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                'unlock_time': '07:00', 'night_music_dir': str(Path(tmp) / 'night'),
+                'morning_music_dir': str(Path(tmp) / 'morning'), 'repeat_days': 7,
+            }
+            reply = await self.say('/lock', A, OWNER)
+            self.assertIn('Закрыл', reply)
+            calls = self.api.methods('setChatPermissions')
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(calls[0].permissions.can_send_messages)
+            self.assertFalse(calls[0].permissions.can_send_photos)
+            self.assertTrue(calls[0].permissions.can_invite_users)
+            self.assertEqual((await self.db.get_chat_lock(A))['locked'], 1)
+            again = await self.say('/lock', A, OWNER)
+            self.assertIn('уже закрыта', again)
+            reply = await self.say('/unlock', A, OWNER)
+            self.assertIn('Открыл', reply)
+            restored = self.api.methods('setChatPermissions')[-1].permissions
+            self.assertTrue(restored.can_send_messages)
+            self.assertTrue(restored.can_send_photos)
+            self.assertTrue(restored.can_invite_users)
+            self.assertEqual((await self.db.get_chat_lock(A))['locked'], 0)
 
     async def test_guard_of_other_chat_cannot_moderate(self):
         self.api.staff[(B, GUEST)] = types.ChatMemberOwner(user=user(GUEST), is_anonymous=False)

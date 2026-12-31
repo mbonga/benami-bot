@@ -14,6 +14,16 @@ chats: []
 # Automatically remember a group on the first message from its administrator or on a join request
 discover_chats: true
 
+# Ежедневное закрытие/открытие управляемых групп и музыка при этом
+schedule:
+  enabled: true
+  timezone: "Europe/Moscow"
+  lock_time: "00:00"          # время закрытия, HH:MM
+  unlock_time: "07:00"        # время открытия, HH:MM
+  night_music_dir: "night"    # относительно каталога конфига; можно абсолютный путь
+  morning_music_dir: "morning"
+  repeat_days: 7              # не повторять трек в течение N дней
+
 # CAS (Combot Anti-Spam) — внешний чёрный список
 # API-ключ тот же, что в Combot API (Authorization: Bearer)
 cas:

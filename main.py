@@ -12,6 +12,7 @@ from config import load_config
 from db import Database
 from handlers import register_handlers
 from handlers.cleanup import cancel_rule_cleanups
+from handlers.group_schedule import load_schedule_settings, schedule_loop
 from handlers.requests import close_checks
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
@@ -43,6 +44,7 @@ async def main():
         raise ValueError('В chats нужен список числовых ID групп Telegram (отрицательные числа)')
     if not chats and not config.get('discover_chats'):
         raise ValueError('Список chats пуст: укажи ID групп или включи discover_chats: true')
+    schedule_settings = load_schedule_settings(config)
 
     # Без глобальной разметки: имена гостей, причины и правила — обычный текст.
     async with Bot(token=bot_token) as bot:
@@ -53,12 +55,18 @@ async def main():
             register_handlers(dp)
             await sync_admins(bot, db, chats, force=True)
             worker = asyncio.create_task(sync_admins_loop(bot, db, chats))
+            schedule_task = (asyncio.create_task(schedule_loop(bot, db, config, schedule_settings))
+                             if schedule_settings['enabled'] else None)
             try:
                 await dp.start_polling(bot, close_bot_session=False)
             finally:
-                worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker
+                for task in (worker, schedule_task):
+                    if task is not None:
+                        task.cancel()
+                for task in (worker, schedule_task):
+                    if task is not None:
+                        with suppress(asyncio.CancelledError):
+                            await task
                 await close_checks(bot)
                 await cancel_rule_cleanups()
         finally:

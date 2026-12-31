@@ -1,0 +1,130 @@
+"""Расписание, закрытие групп и выбор музыки без повторов."""
+
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from aiogram import types
+
+from db import Database
+from handlers.group_schedule import (
+    _latest_boundary, _send_random_music, load_schedule_settings, lock_group,
+    run_schedule_once, unlock_group,
+)
+
+A = -1001234567890
+MSK = ZoneInfo('Europe/Moscow')
+
+
+class FakeBot:
+    def __init__(self):
+        self.permissions = types.ChatPermissions(
+            can_send_messages=True, can_send_photos=True, can_invite_users=True,
+            can_pin_messages=True,
+        )
+        self.permission_calls = []
+        self.audio_calls = []
+
+    async def get_chat(self, chat_id):
+        return SimpleNamespace(id=chat_id, type='supergroup', permissions=self.permissions)
+
+    async def set_chat_permissions(self, chat_id, permissions):
+        self.permission_calls.append((chat_id, permissions))
+        self.permissions = permissions
+        return True
+
+    async def send_audio(self, chat_id, **kwargs):
+        self.audio_calls.append((chat_id, kwargs))
+        return None
+
+
+class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.night = root / 'night'
+        self.morning = root / 'morning'
+        self.night.mkdir()
+        self.morning.mkdir()
+        for name in ('a.mp3', 'b.mp3', 'c.mp3'):
+            (self.night / name).write_bytes(b'x')
+        (self.morning / 'm.mp3').write_bytes(b'x')
+        self.db = Database(str(root / 'test.sqlite'))
+        await self.db.initialize()
+        self.addAsyncCleanup(self.db.close)
+        self.bot = FakeBot()
+
+    async def test_lock_saves_and_restores_permissions_and_plays_music(self):
+        song = await lock_group(self.bot, self.db, A, night_dir=self.night, repeat_days=7)
+        self.assertIn(song, {'a.mp3', 'b.mp3', 'c.mp3'})
+        locked = self.bot.permission_calls[0][1]
+        self.assertFalse(locked.can_send_messages)
+        self.assertFalse(locked.can_send_photos)
+        self.assertTrue(locked.can_invite_users)
+        state = await self.db.get_chat_lock(A)
+        self.assertEqual(state['locked'], 1)
+        self.assertTrue(state['saved_permissions'])
+        self.assertEqual(len(self.bot.audio_calls), 1)
+        self.assertIsNone(await lock_group(self.bot, self.db, A, night_dir=self.night))
+        morning_song = await unlock_group(self.bot, self.db, A, morning_dir=self.morning, repeat_days=7)
+        self.assertEqual(morning_song, 'm.mp3')
+        restored = self.bot.permission_calls[-1][1]
+        self.assertTrue(restored.can_send_messages)
+        self.assertTrue(restored.can_send_photos)
+        self.assertTrue(restored.can_invite_users)
+        state = await self.db.get_chat_lock(A)
+        self.assertEqual(state['locked'], 0)
+        self.assertIsNone(state['saved_permissions'])
+        self.assertIsNone(await unlock_group(self.bot, self.db, A, morning_dir=self.morning))
+
+    async def test_music_selection_avoids_repeats_within_window(self):
+        picks = []
+        for _ in range(3):
+            picks.append(await _send_random_music(self.bot, self.db, A, 'night', self.night, 7))
+        self.assertEqual(set(picks), {'a.mp3', 'b.mp3', 'c.mp3'})
+        recent = await self.db.recent_music_filenames(A, 'night', 7)
+        self.assertEqual(set(recent), {'a.mp3', 'b.mp3', 'c.mp3'})
+        # Треков меньше, чем дней: выбирается один из давно не игравших, без падения.
+        self.assertIn(await _send_random_music(self.bot, self.db, A, 'night', self.night, 7), set(picks))
+        # Утро хранится отдельно.
+        self.assertEqual(await _send_random_music(self.bot, self.db, A, 'morning', self.morning, 7), 'm.mp3')
+
+    def test_latest_boundary_handles_plain_and_overnight_schedule(self):
+        plain = load_schedule_settings({'schedule': {'enabled': True, 'lock_time': '00:00',
+                                                     'unlock_time': '07:00'}})
+        self.assertEqual(_latest_boundary(datetime(2026, 12, 31, 0, 30, tzinfo=MSK), plain)[1], 'lock')
+        self.assertEqual(_latest_boundary(datetime(2026, 12, 31, 7, 30, tzinfo=MSK), plain)[1], 'unlock')
+        overnight = load_schedule_settings({'schedule': {'enabled': True, 'lock_time': '23:00',
+                                                        'unlock_time': '07:00'}})
+        moment, action = _latest_boundary(datetime(2026, 12, 31, 0, 30, tzinfo=MSK), overnight)
+        self.assertEqual((moment.date().isoformat(), action), ('2026-12-30', 'lock'))
+
+    async def test_daily_schedule_locks_and_unlocks_once(self):
+        config = {
+            'chats': [A],
+            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        now = datetime(2026, 12, 31, 0, 0, 5, tzinfo=MSK)
+        await run_schedule_once(self.bot, self.db, config, settings, now=now)
+        self.assertEqual((await self.db.get_chat_lock(A))['locked'], 1)
+        self.assertEqual(len(self.bot.audio_calls), 1)
+        await run_schedule_once(self.bot, self.db, config, settings, now=now)
+        self.assertEqual(len(self.bot.audio_calls), 1)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual((await self.db.get_chat_lock(A))['locked'], 0)
+        self.assertEqual(len(self.bot.audio_calls), 2)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 7, 1, tzinfo=MSK))
+        self.assertEqual(len(self.bot.audio_calls), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

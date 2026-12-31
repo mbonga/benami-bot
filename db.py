@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -18,7 +18,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
@@ -26,6 +26,16 @@ _KNOWN_USERS_INDEX = 'CREATE INDEX known_users_name ON known_users(chat_id, user
 _L2_ADMINS_TABLE = '''CREATE TABLE l2_admins (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, granted_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, user_id))'''
+_CHAT_LOCK_TABLE = '''CREATE TABLE chat_lock (
+    chat_id INTEGER PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0,
+    saved_permissions TEXT, updated_at TEXT NOT NULL)'''
+_MUSIC_HISTORY_TABLE = '''CREATE TABLE music_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, kind TEXT NOT NULL,
+    filename TEXT NOT NULL, played_at TEXT NOT NULL)'''
+_MUSIC_HISTORY_INDEX = 'CREATE INDEX music_history_recent ON music_history(chat_id, kind, played_at)'
+_SCHEDULE_EVENTS_TABLE = '''CREATE TABLE schedule_events (
+    chat_id INTEGER NOT NULL, action TEXT NOT NULL, day TEXT NOT NULL,
+    done_at TEXT NOT NULL, PRIMARY KEY (chat_id, action, day))'''
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -62,6 +72,10 @@ _SCHEMA = (
     _KNOWN_USERS_TABLE,
     _KNOWN_USERS_INDEX,
     _L2_ADMINS_TABLE,
+    _CHAT_LOCK_TABLE,
+    _MUSIC_HISTORY_TABLE,
+    _MUSIC_HISTORY_INDEX,
+    _SCHEDULE_EVENTS_TABLE,
 )
 
 
@@ -97,9 +111,18 @@ class Database:
                 if app == _APPLICATION_ID and version == 2:
                     # v2 → v3: отметка, что права администратора Telegram выданы ботом через L2.
                     conn.execute(_L2_ADMINS_TABLE)
-                    conn.execute(f'PRAGMA user_version = {_SCHEMA_VERSION}')
-                    version = _SCHEMA_VERSION
-                    logger.info('База данных обновлена до версии %s', _SCHEMA_VERSION)
+                    conn.execute('PRAGMA user_version = 3')
+                    version = 3
+                    logger.info('База данных обновлена до версии 3')
+                if app == _APPLICATION_ID and version == 3:
+                    # v3 → v4: закрытие группы, расписание и память проигранной музыки.
+                    conn.execute(_CHAT_LOCK_TABLE)
+                    conn.execute(_MUSIC_HISTORY_TABLE)
+                    conn.execute(_MUSIC_HISTORY_INDEX)
+                    conn.execute(_SCHEDULE_EVENTS_TABLE)
+                    conn.execute('PRAGMA user_version = 4')
+                    version = 4
+                    logger.info('База данных обновлена до версии 4')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -331,5 +354,45 @@ class Database:
 
     async def get_mute_log(self, chat_id: int, limit: int = 50) -> list:
         return self._query(chat_id, 'SELECT * FROM mute_log WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
+
+    # ========================================================
+    # ЗАКРЫТИЕ ГРУППЫ, РАСПИСАНИЕ И ПАМЯТЬ МУЗЫКИ
+    # ========================================================
+
+    async def get_chat_lock(self, chat_id: int) -> Optional[dict]:
+        row = self._query(chat_id, 'SELECT * FROM chat_lock WHERE chat_id = ?').fetchone()
+        return dict(row) if row else None
+
+    async def set_chat_lock(self, chat_id: int, locked: bool, saved_permissions: Optional[str]):
+        self._query(chat_id, '''INSERT INTO chat_lock (chat_id, locked, saved_permissions, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET locked = excluded.locked,
+            saved_permissions = excluded.saved_permissions, updated_at = excluded.updated_at''',
+                    1 if locked else 0, saved_permissions, _now())
+
+    async def schedule_event_done(self, chat_id: int, action: str, day: str) -> bool:
+        row = self._query(
+            chat_id, 'SELECT 1 FROM schedule_events WHERE chat_id = ? AND action = ? AND day = ?',
+            action, day).fetchone()
+        return row is not None
+
+    async def mark_schedule_event(self, chat_id: int, action: str, day: str):
+        self._query(chat_id, '''INSERT OR IGNORE INTO schedule_events (chat_id, action, day, done_at)
+            VALUES (?, ?, ?, ?)''', action, day, _now())
+
+    async def remember_music(self, chat_id: int, kind: str, filename: str):
+        self._query(chat_id, 'INSERT INTO music_history (chat_id, kind, filename, played_at) VALUES (?, ?, ?, ?)',
+                    kind, filename, _now())
+
+    async def recent_music_filenames(self, chat_id: int, kind: str, days: int) -> list:
+        cutoff = (datetime.now(MSK) - timedelta(days=days)).isoformat(timespec='microseconds')
+        rows = self._query(chat_id, '''SELECT filename FROM music_history
+            WHERE chat_id = ? AND kind = ? AND played_at >= ?
+            GROUP BY filename ORDER BY MAX(played_at) DESC''', kind, cutoff).fetchall()
+        return [row['filename'] for row in rows]
+
+    async def last_music_played(self, chat_id: int, kind: str) -> dict:
+        rows = self._query(chat_id, '''SELECT filename, MAX(played_at) AS last_played FROM music_history
+            WHERE chat_id = ? AND kind = ? GROUP BY filename''', kind).fetchall()
+        return {row['filename']: row['last_played'] for row in rows}
 
     get_mute_logs = get_mute_log

@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from db import ADMIN_REFRESH_MARGIN, ADMIN_SYNC_INTERVAL, DEFAULT_RULES, Database, _APPLICATION_ID
+from db import ADMIN_REFRESH_MARGIN, ADMIN_SYNC_INTERVAL, DEFAULT_RULES, Database, MSK, _APPLICATION_ID
 
 
 A, B, USER = -100123, -100456, 77
@@ -254,3 +254,40 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await db.has_l2_admin_grant(USER, A))
             finally:
                 await db.close()
+
+    async def test_v3_database_migrates_to_lock_and_schedule_tables(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v3.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 3')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                await db.set_chat_lock(A, True, '{}')
+                self.assertEqual((await db.get_chat_lock(A))['locked'], 1)
+                await db.remember_music(A, 'night', 'song.mp3')
+                self.assertEqual(await db.recent_music_filenames(A, 'night', 7), ['song.mp3'])
+            finally:
+                await db.close()
+
+    async def test_music_history_window_and_schedule_events(self):
+        await self.db.remember_music(A, 'night', 'old.mp3')
+        await self.db.remember_music(A, 'night', 'new.mp3')
+        old = (datetime.now(MSK) - timedelta(days=8)).isoformat(timespec='microseconds')
+        with self.db._chat_conn(A) as conn:
+            conn.execute("UPDATE music_history SET played_at = ? WHERE chat_id = ? AND kind = 'night' AND filename = 'old.mp3'", (old, A))
+        self.assertEqual(await self.db.recent_music_filenames(A, 'night', 7), ['new.mp3'])
+        self.assertIn('old.mp3', await self.db.last_music_played(A, 'night'))
+        self.assertFalse(await self.db.schedule_event_done(A, 'lock', '2026-12-31'))
+        await self.db.mark_schedule_event(A, 'lock', '2026-12-31')
+        self.assertTrue(await self.db.schedule_event_done(A, 'lock', '2026-12-31'))
+        self.assertFalse(await self.db.schedule_event_done(B, 'lock', '2026-12-31'))
+        await self.db.set_chat_lock(A, True, '{"can_send_messages": true}')
+        self.assertEqual((await self.db.get_chat_lock(A))['locked'], 1)
+        await self.db.set_chat_lock(A, False, None)
+        state = await self.db.get_chat_lock(A)
+        self.assertEqual(state['locked'], 0)
+        self.assertIsNone(state['saved_permissions'])

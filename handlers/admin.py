@@ -11,6 +11,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemo
 
 from .access import is_guard
 from .cleanup import delete_later
+from .group_schedule import load_schedule_settings, lock_group, unlock_group
 from .targets import resolve_username
 
 router = Router()
@@ -309,6 +310,42 @@ async def cmd_remove_promote2(message: types.Message, command: CommandObject, bo
         await _say(message, f"Снял L2 у {user.label} в этой группе. Права администратора Telegram не менял — они выданы не мной.")
 
 
+@router.message(Command("lock"))
+async def cmd_lock(message: types.Message, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config):
+        return
+    chat_id = message.chat.id
+    state = await db.get_chat_lock(chat_id)
+    if state and state.get("locked"):
+        return await _say(message, "Группа уже закрыта. Открыть — /unlock.")
+    settings = load_schedule_settings(config)
+    try:
+        await lock_group(bot, db, chat_id, night_dir=settings["night_music_dir"],
+                         repeat_days=settings["repeat_days"])
+    except TelegramAPIError:
+        logger.warning("Не удалось закрыть группу %s", chat_id, exc_info=True)
+        return await _say(message, "Не смог закрыть группу. Проверь, что у меня есть право ограничивать участников.")
+    await _say(message, "🔒 Закрыл группу: обычные участники пока не могут писать. Открыть — /unlock.")
+
+
+@router.message(Command("unlock"))
+async def cmd_unlock(message: types.Message, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config):
+        return
+    chat_id = message.chat.id
+    state = await db.get_chat_lock(chat_id)
+    if not state or not state.get("locked"):
+        return await _say(message, "Группа уже открыта.")
+    settings = load_schedule_settings(config)
+    try:
+        await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
+                           repeat_days=settings["repeat_days"])
+    except TelegramAPIError:
+        logger.warning("Не удалось открыть группу %s", chat_id, exc_info=True)
+        return await _say(message, "Не смог открыть группу. Проверь мои права в группе.")
+    await _say(message, "🔓 Открыл группу: участники снова могут писать.")
+
+
 LOG_SECTIONS = {"join": "Заявки", "moderation": "Решения стражи", "mute": "Ограничения переписки"}
 ACTIONS = {
     "WARN": "предупреждение", "MUTE": "ограничение переписки", "BAN": "блокировка",
@@ -361,6 +398,8 @@ HELP_TEXT = (
     "/mute ID [срок] [причина] — ограничить переписку. Например, 15m, 1h или 1d; без срока — бессрочно.\n"
     "/kick ID [причина] — удалить без постоянной блокировки\n"
     "/ban ID [причина] — заблокировать\n"
+    "/lock — закрыть группу для обычных участников\n"
+    "/unlock — открыть группу обратно\n"
     "В ответе на сообщение участника не указывай ID. Можно указать @имя — я поищу его среди известных участников и администраторов этой группы или запрошу в Telegram.\n\n"
     "/rules — прочесть правила группы\n"
     "/logs [all|join|moderation|mute] [1–50] — открыть журнал (до 50 записей на раздел)\n"
