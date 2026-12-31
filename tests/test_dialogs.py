@@ -81,7 +81,7 @@ class LocalSession(BaseSession):
             return True
         if name in {'answerCallbackQuery', 'approveChatJoinRequest', 'declineChatJoinRequest',
                     'deleteMessage', 'editMessageReplyMarkup', 'restrictChatMember', 'promoteChatMember',
-                    'banChatMember', 'unbanChatMember'}:
+                    'banChatMember', 'unbanChatMember', 'unpinChatMessage'}:
             return True
         self.unexpected.append(name)
         raise AssertionError(f'Unexpected Telegram method: {name}')
@@ -324,6 +324,33 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(logs[0]['action'], 'SPAM')
         self.assertEqual(await self.db.get_moderation_logs(d), [])
         self.assertTrue(any(m.chat.id == c and 'я убрал' in m.text for m in self.api.sent))
+
+    async def test_caption_links_are_moderated(self):
+        self.config['moderation'] = {'links': {'allow': False}}
+        msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=user(GUEST),
+                            caption='Ссылка: https://example.com')
+        await self.feed(message=msg)
+        deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
+        self.assertIn((A, msg.message_id), deleted)
+        log, = await self.db.get_moderation_logs(A)
+        self.assertEqual(log['action'], 'LINK_BLOCK')
+        self.assertTrue(any(m.chat.id == A and 'я убрал твою ссылку' in (m.text or '') for m in self.api.sent))
+
+        entity = types.MessageEntity(type='text_link', offset=0, length=4, url='https://example.com')
+        msg2 = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), from_user=user(GUEST),
+                             caption='сюда', caption_entities=[entity])
+        await self.feed(message=msg2)
+        self.assertIn((A, msg2.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        logs = await self.db.get_moderation_logs(A)
+        self.assertEqual([row['action'] for row in logs[:2]], ['LINK_BLOCK', 'LINK_BLOCK'])
+
+    async def test_automatic_channel_post_is_unpinned(self):
+        channel = types.Chat(id=-1001505567651, type='channel', title='Кольцо Соломона', username='aj_times')
+        msg = types.Message(message_id=next(self.seq), date=NOW, chat=chat(A), sender_chat=channel,
+                            is_automatic_forward=True, text='Новая запись канала')
+        await self.feed(message=msg)
+        unpins = self.api.methods('unpinChatMessage')
+        self.assertEqual((unpins[0].chat_id, unpins[0].message_id), (A, msg.message_id))
 
     async def test_editrules_rejects_non_owner_even_with_admin_role(self):
         flags = {name: False for name, field in types.ChatMemberAdministrator.model_fields.items()

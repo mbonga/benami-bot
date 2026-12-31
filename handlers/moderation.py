@@ -251,10 +251,24 @@ def _has_profanity(text: str, settings: dict) -> bool:
     return any(word and word.casefold() in text.casefold() for word in settings.get("words", []))
 
 
-@router.message(F.chat.type.in_(GROUP_TYPES), F.text)
+@router.message(F.chat.type.in_(GROUP_TYPES), F.is_automatic_forward)
+async def unpin_channel_post(message: types.Message, bot: Bot, config):
+    """Автоматически откреплять новые записи канала в привязанном чате."""
+    if message.chat.id not in config.get("chats", []):
+        return
+    try:
+        await bot.unpin_chat_message(chat_id=message.chat.id, message_id=message.message_id)
+    except TelegramAPIError:
+        logger.debug("Не удалось открепить запись канала %s в чате %s",
+                     message.message_id, message.chat.id, exc_info=True)
+
+
+@router.message(F.chat.type.in_(GROUP_TYPES), F.text | F.caption)
 async def message_moderation(message: types.Message, bot: Bot, db, config):
     if not _managed(message, config) or message.sender_chat or not message.from_user or message.from_user.is_bot:
         return
+    text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities or []
     settings = config.get("moderation", {})
     spam = settings.get("spam", {})
     per_minute = settings.get("frequency", {}).get("max_per_minute", 0)
@@ -266,10 +280,10 @@ async def message_moderation(message: types.Message, bot: Bot, db, config):
     if burst:
         action, reason, notice = "SPAM", "Превышен лимит за окно", "я убрал твоё сообщение. Не спеши, дай другим высказаться."
     elif settings.get("links", {}).get("allow") is False and (
-        re.search(r"https?://", message.text, re.IGNORECASE) or any(e.type in {"url", "text_link"} for e in message.entities or [])
+        re.search(r"https?://", text, re.IGNORECASE) or any(e.type in {"url", "text_link"} for e in entities)
     ):
         action, reason, notice = "LINK_BLOCK", "Запрещённая ссылка", "я убрал твою ссылку. Здесь ссылки не разрешены."
-    elif _has_profanity(message.text, settings.get("profanity", {})):
+    elif _has_profanity(text, settings.get("profanity", {})):
         action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
     elif frequent:
         action, reason, notice = "FREQUENCY", f"Превышен лимит {per_minute}/мин", "я убрал твоё сообщение. Подожди минуту, прежде чем снова взять слово."
