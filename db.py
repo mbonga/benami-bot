@@ -11,6 +11,7 @@
 
 import logging
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +27,7 @@ class Database:
             uri: SQLAlchemy-style URI или путь к файлу.
         """
         if uri.startswith('sqlite:///'):
-            self.db_path = str(Path(uri).parent / Path(uri.name))
+            self.db_path = uri.replace('sqlite:///', '', 1)
         else:
             self.db_path = uri
         self._conn: Optional[sqlite3.Connection] = None
