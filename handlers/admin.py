@@ -3,6 +3,7 @@
 import logging
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 
 from aiogram import Bot, F, Router, types
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -325,7 +326,6 @@ async def cmd_lock(message: types.Message, bot: Bot, db, config):
     except TelegramAPIError:
         logger.warning("Не удалось закрыть группу %s", chat_id, exc_info=True)
         return await _say(message, "Не смог закрыть группу. Проверь, что у меня есть право ограничивать участников.")
-    await _say(message, "🔒 Закрыл группу: обычные участники пока не могут писать. Открыть — /unlock.")
 
 
 @router.message(Command("unlock"))
@@ -339,11 +339,10 @@ async def cmd_unlock(message: types.Message, bot: Bot, db, config):
     settings = load_schedule_settings(config)
     try:
         await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
-                           repeat_days=settings["repeat_days"])
+                           repeat_days=settings["repeat_days"], now=datetime.now(settings["timezone"]))
     except TelegramAPIError:
         logger.warning("Не удалось открыть группу %s", chat_id, exc_info=True)
         return await _say(message, "Не смог открыть группу. Проверь мои права в группе.")
-    await _say(message, "🔓 Открыл группу: участники снова могут писать.")
 
 
 LOG_SECTIONS = {"join": "Заявки", "moderation": "Решения стражи", "mute": "Ограничения переписки"}

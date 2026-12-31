@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot, types
 from aiogram.exceptions import TelegramAPIError
 
+from .production_calendar import NIGHT_MESSAGE, morning_message
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_TZ = "Europe/Moscow"
@@ -121,6 +123,13 @@ async def _send_random_music(bot: Bot, db, chat_id: int, kind: str, directory: P
     return choice.name
 
 
+async def _send_text(bot: Bot, chat_id: int, text: str):
+    try:
+        await bot.send_message(chat_id, text)
+    except TelegramAPIError:
+        logger.warning("Не удалось отправить сообщение в чат %s", chat_id, exc_info=True)
+
+
 async def lock_group(bot: Bot, db, chat_id: int, *, night_dir: Path,
                      repeat_days: int = 7) -> Optional[str]:
     """Закрыть группу для обычных участников; вернуть имя проигранного трека."""
@@ -135,11 +144,12 @@ async def lock_group(bot: Bot, db, chat_id: int, *, night_dir: Path,
     locked.update({field: False for field in SEND_FIELDS})
     await bot.set_chat_permissions(chat_id, types.ChatPermissions(**locked))
     await db.set_chat_lock(chat_id, True, json.dumps(current, ensure_ascii=False))
+    await _send_text(bot, chat_id, NIGHT_MESSAGE)
     return await _send_random_music(bot, db, chat_id, "night", night_dir, repeat_days)
 
 
 async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
-                       repeat_days: int = 7) -> Optional[str]:
+                       repeat_days: int = 7, now: Optional[datetime] = None) -> Optional[str]:
     """Открыть группу, восстановив сохранённые права; вернуть имя трека."""
     state = await db.get_chat_lock(chat_id)
     if not state or not state.get("locked"):
@@ -155,6 +165,8 @@ async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
     permissions = saved if saved else dict(DEFAULT_OPEN_PERMISSIONS)
     await bot.set_chat_permissions(chat_id, types.ChatPermissions(**permissions))
     await db.set_chat_lock(chat_id, False, None)
+    day = now.date() if now is not None else datetime.now(ZoneInfo(DEFAULT_TZ)).date()
+    await _send_text(bot, chat_id, morning_message(day))
     return await _send_random_music(bot, db, chat_id, "morning", morning_dir, repeat_days)
 
 
@@ -189,7 +201,7 @@ async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict]
                                  repeat_days=settings["repeat_days"])
             else:
                 await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
-                                   repeat_days=settings["repeat_days"])
+                                   repeat_days=settings["repeat_days"], now=now)
             await db.mark_schedule_event(chat_id, action, day)
         except Exception:
             logger.exception("Не удалось выполнить расписание %s для чата %s", action, chat_id)

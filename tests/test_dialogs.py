@@ -227,7 +227,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                 'morning_music_dir': str(Path(tmp) / 'morning'), 'repeat_days': 7,
             }
             reply = await self.say('/lock', A, OWNER)
-            self.assertIn('Закрыл', reply)
+            self.assertIn('Спите спокойно, жители Багдада', reply)
             calls = self.api.methods('setChatPermissions')
             self.assertEqual(len(calls), 1)
             self.assertFalse(calls[0].permissions.can_send_messages)
@@ -237,7 +237,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             again = await self.say('/lock', A, OWNER)
             self.assertIn('уже закрыта', again)
             reply = await self.say('/unlock', A, OWNER)
-            self.assertIn('Открыл', reply)
+            self.assertIn('Доброго утра!', reply)
             restored = self.api.methods('setChatPermissions')[-1].permissions
             self.assertTrue(restored.can_send_messages)
             self.assertTrue(restored.can_send_photos)

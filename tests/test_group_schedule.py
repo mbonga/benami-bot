@@ -27,6 +27,7 @@ class FakeBot:
         )
         self.permission_calls = []
         self.audio_calls = []
+        self.text_messages = []
 
     async def get_chat(self, chat_id):
         return SimpleNamespace(id=chat_id, type='supergroup', permissions=self.permissions)
@@ -38,6 +39,10 @@ class FakeBot:
 
     async def send_audio(self, chat_id, **kwargs):
         self.audio_calls.append((chat_id, kwargs))
+        return None
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.text_messages.append((chat_id, text))
         return None
 
 
@@ -69,6 +74,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['locked'], 1)
         self.assertTrue(state['saved_permissions'])
         self.assertEqual(len(self.bot.audio_calls), 1)
+        self.assertIn('Спите спокойно, жители Багдада', self.bot.text_messages[-1][1])
         self.assertIsNone(await lock_group(self.bot, self.db, A, night_dir=self.night))
         morning_song = await unlock_group(self.bot, self.db, A, morning_dir=self.morning, repeat_days=7)
         self.assertEqual(morning_song, 'm.mp3')
@@ -79,6 +85,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         state = await self.db.get_chat_lock(A)
         self.assertEqual(state['locked'], 0)
         self.assertIsNone(state['saved_permissions'])
+        self.assertIn('Доброго утра!', self.bot.text_messages[-1][1])
         self.assertIsNone(await unlock_group(self.bot, self.db, A, morning_dir=self.morning))
 
     async def test_music_selection_avoids_repeats_within_window(self):
@@ -121,6 +128,8 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
                                 now=datetime(2026, 12, 31, 7, 0, 5, tzinfo=MSK))
         self.assertEqual((await self.db.get_chat_lock(A))['locked'], 0)
         self.assertEqual(len(self.bot.audio_calls), 2)
+        self.assertIn('31 декабря 2026 года', self.bot.text_messages[-1][1])
+        self.assertIn('выходной', self.bot.text_messages[-1][1])
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2026, 12, 31, 7, 1, tzinfo=MSK))
         self.assertEqual(len(self.bot.audio_calls), 2)
