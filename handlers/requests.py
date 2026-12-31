@@ -139,16 +139,23 @@ async def _decline(check: Check, bot: Bot, db, reason: str, *, kick: bool = Fals
     await db.log_join(check.user.id, check.user.username, status, reason, bot.id, chat_id=check.chat_id)
 
 
-async def _greet(check: Check, bot: Bot, *, guard: bool = False, telegram_admin: bool = False):
+async def _greet(check: Check, bot: Bot, *, greeting: str = "new",
+                 telegram_admin: bool = False):
+    """Публичное приветствие: новичок, старый друг (L1) или младший хозяин (L2)."""
     mention = _mention(check.user)
-    text = f"Добро пожаловать, {mention}!"
-    if guard and telegram_admin:
-        text += " Ты в страже этого чата и администратор группы: можешь удалять сообщения и ограничивать участников. Мои команды для стражи — /help."
-    elif guard:
-        text += " Ты в страже этого чата. Мои команды для стражи — /help."
+    if greeting == "junior":
+        text = f"Добро пожаловать, {mention}! Ты здесь младший хозяин."
+        if telegram_admin:
+            text += (" Ты в страже этого чата и администратор группы: можешь удалять сообщения "
+                     "и ограничивать участников. Мои команды для стражи — /help.")
+        else:
+            text += " Ты в страже этого чата. Мои команды для стражи — /help."
+    elif greeting == "friend":
+        text = (f"Добро пожаловать, {mention}! Ты уже старый друг этого двора — "
+                "проходи, тебе всегда рады.")
     else:
-        text += " Я Бен-Ами. Проходи, здесь тебе рады."
-    await send_ephemeral(bot, check.chat_id, check.user.id, text, parse_mode="HTML")
+        text = f"Добро пожаловать, {mention}! Я Бен-Ами. Проходи, здесь тебе рады."
+    await bot.send_message(check.chat_id, text, parse_mode="HTML")
 
 
 async def _grant_l2_admin(check: Check, bot: Bot, db, user: types.User) -> bool:
@@ -282,7 +289,8 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
                               bot.id, chat_id=chat_id)
             guard = level == 2 and await db.add_to_admins(user.id, user.username, chat_id=chat_id)
             telegram_admin = guard and await _grant_l2_admin(check, bot, db, user)
-            await _greet(check, bot, guard=guard, telegram_admin=telegram_admin)
+            await _greet(check, bot, greeting="junior" if level == 2 else "friend",
+                         telegram_admin=telegram_admin)
             return
 
         # Не в чёрных и не в белых списках: сразу принимаем и запускаем проверку в чате.
@@ -452,7 +460,8 @@ async def handle_check_message(message: types.Message, bot: Bot, db, check_key: 
             await db.log_join(user.id, user.username, "APPROVED", "Правила приняты", bot.id, chat_id=check.chat_id)
         finally:
             await _discard(check, bot)
-        await _greet(check, bot, guard=guard, telegram_admin=telegram_admin)
+        await _greet(check, bot, greeting="junior" if guard else "new",
+                     telegram_admin=telegram_admin)
 
 
 async def close_checks(bot: Bot):

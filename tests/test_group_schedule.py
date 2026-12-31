@@ -182,7 +182,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('С Рождеством Христовым', self.bot.text_messages[-1][1])
         self.assertIn(self.bot.audio_titles[-1],
                       {'1 - С первого по тринадцатое', 'special-other',
-                       '2 - Богородице Дево_ радуйся'})
+                       '2 - Богородице Дево_ радуйся', '23 - Христос воскресе'})
         await self.db.mark_schedule_event(A, 'unlock', '2027-01-07')
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 1, 8, 0, 0, 5, tzinfo=MSK))

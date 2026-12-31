@@ -316,6 +316,11 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     async def test_l2_join_promotes_to_telegram_admin(self):
         await self.db.add_to_whitelist(GUEST, level=2, chat_id=A)
         await self.request()
+        greeting, = [m for m in self.api.sent if m.chat.id == A]
+        self.assertIsNone(greeting.ephemeral_message_id)
+        self.assertIn('<a href="tg://user?id=22222">Анна</a>', greeting.text)
+        self.assertIn('младший хозяин', greeting.text)
+        self.assertIn('администратор группы', greeting.text)
         promote, = self.api.methods('promoteChatMember')
         self.assertEqual((promote.chat_id, promote.user_id), (A, GUEST))
         self.assertTrue(promote.can_delete_messages)
@@ -606,8 +611,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         await self.db.add_to_whitelist(GUEST, level=1, chat_id=A)
         await self.request()
         self.assertEqual(self.approvals(), [(A, GUEST)])
-        self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
-        self.assertFalse(any(m.reply_markup for m in self.api.sent))
+        greeting, = [m for m in self.api.sent if m.chat.id == A]
+        self.assertIsNone(greeting.ephemeral_message_id)
+        self.assertIn('<a href="tg://user?id=22222">Анна</a>', greeting.text)
+        self.assertIn('старый друг', greeting.text)
 
     async def test_first_admin_message_registers_group(self):
         self.config.update(chats=[], discover_chats=True)
@@ -680,8 +687,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.db.is_whitelisted(GUEST, B))
         self.assertTrue(any(m.chat.id == A and str(GUEST) in m.text for m in self.api.sent))
         greeting = next(m for m in self.api.sent if 'Добро пожаловать' in (m.text or ''))
-        self.assertEqual(greeting.receiver_user.id, GUEST)
-        self.assertIsNotNone(greeting.ephemeral_message_id)
+        self.assertIsNone(greeting.ephemeral_message_id)
+        self.assertIn('Проходи, здесь тебе рады', greeting.text)
 
     async def test_ephemeral_check_rules_are_deleted_on_schedule(self):
         from handlers.requests import close_checks
