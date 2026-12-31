@@ -82,6 +82,8 @@ def orthodox_easter(year: int) -> date:
 
 
 NEW_YEAR_SONG = "1 - С первого по тринадцатое.mp3"
+NATIVITY_SONG = "2 - Богородице Дево_ радуйся.mp3"
+EASTER_SONG = "23 - Христос воскресе.mp3"
 
 
 def special_night_message(day: date) -> str | None:
@@ -101,4 +103,8 @@ def special_night_message(day: date) -> str | None:
 def special_music_filename(day: date) -> str | None:
     if day.month == 1 and day.day in (1, 13):
         return NEW_YEAR_SONG
+    if day.month == 1 and day.day == 8:
+        return NATIVITY_SONG
+    if day == orthodox_easter(day.year):
+        return EASTER_SONG
     return None

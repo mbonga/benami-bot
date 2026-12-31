@@ -63,6 +63,8 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
             (self.night / name).write_bytes(b'x')
         (self.morning / 'm.mp3').write_bytes(b'x')
         (self.special / '1 - С первого по тринадцатое.mp3').write_bytes(b'x')
+        (self.special / '2 - Богородице Дево_ радуйся.mp3').write_bytes(b'x')
+        (self.special / '23 - Христос воскресе.mp3').write_bytes(b'x')
         (self.special / 'special-other.mp3').write_bytes(b'x')
         self.db = Database(str(root / 'test.sqlite'))
         await self.db.initialize()
@@ -180,13 +182,17 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('С Рождеством Христовым', self.bot.text_messages[-1][1])
         self.assertIn(self.bot.audio_titles[-1],
                       {'1 - С первого по тринадцатое', 'special-other'})
+        await self.db.mark_schedule_event(A, 'unlock', '2027-01-07')
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 8, 0, 0, 5, tzinfo=MSK))
+        self.assertIn('2 - Богородице Дево_ радуйся', self.bot.audio_titles[-1])
+        self.assertEqual(self.bot.permission_calls, [])
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 5, 2, 0, 0, 5, tzinfo=MSK))
         self.assertEqual(self.bot.permission_calls, [])
         self.assertIsNone(await self.db.get_chat_lock(A))
         self.assertIn('Со светлой Пасхой', self.bot.text_messages[-1][1])
-        self.assertIn(self.bot.audio_titles[-1],
-                      {'1 - С первого по тринадцатое', 'special-other'})
+        self.assertEqual(self.bot.audio_titles[-1], '23 - Христос воскресе')
 
 
 if __name__ == '__main__':
