@@ -196,6 +196,15 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.db.remember_user(USER, None, A)
         self.assertEqual(await self.db.find_user_by_username(A, '@Xo_ID'), USER)
 
+    async def test_find_user_by_username_checks_lists_and_join_logs(self):
+        await self.db.add_to_whitelist(11, 'white_user', chat_id=A)
+        await self.db.add_to_blacklist(22, 'black_user', chat_id=A)
+        await self.db.log_join(33, 'joined_user', 'APPROVED', chat_id=A)
+        self.assertEqual(await self.db.find_user_by_username(A, '@WHITE_USER'), 11)
+        self.assertEqual(await self.db.find_user_by_username(A, '@black_user'), 22)
+        self.assertEqual(await self.db.find_user_by_username(A, '@joined_user'), 33)
+        self.assertIsNone(await self.db.find_user_by_username(B, '@white_user'))
+
     async def test_v1_database_migrates_to_known_users_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'v1.db'

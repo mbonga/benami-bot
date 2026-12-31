@@ -12,6 +12,7 @@ from unittest.mock import patch
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest
 
 from db import Database
 from handlers import register_handlers
@@ -58,6 +59,8 @@ class LocalSession(BaseSession):
             return msg.as_(bot)
         if name == 'getMe':
             return user(BOT)
+        if name == 'getChat':
+            raise TelegramBadRequest(method=method, message='Bad Request: chat not found')
         if name == 'getChatAdministrators':
             return [member for (cid, _), member in self.staff.items() if cid == method.chat_id]
         if name == 'getChatMember':
@@ -444,6 +447,20 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_cas_verdict({'ok': True, 'result': {'offenses': 0}}))
         self.assertIsNone(_cas_verdict({'ok': False, 'description': 'API key required'}))
         self.assertIsNone(_cas_verdict('not a dict'))
+
+    async def test_resolve_username_falls_back_to_telegram_and_remembers(self):
+        from handlers.targets import resolve_username
+        class FakeBot:
+            async def get_chat(self, username):
+                assert username == '@fresh_user'
+                return types.Chat(id=990011, type='private', first_name='Fresh')
+        self.assertEqual(await resolve_username(FakeBot(), self.db, A, '@fresh_user'), 990011)
+        self.assertEqual(await self.db.find_user_by_username(A, '@fresh_user'), 990011)
+
+        class ChannelBot:
+            async def get_chat(self, username):
+                return types.Chat(id=-100123456, type='channel', title='Some channel')
+        self.assertIsNone(await resolve_username(ChannelBot(), self.db, A, '@somechannel'))
 
     async def test_cas_flagged_join_request_is_declined(self):
         from handlers.requests import close_checks

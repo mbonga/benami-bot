@@ -241,18 +241,26 @@ class Database:
             user_id, username.lstrip('@'), _now())
 
     async def find_user_by_username(self, chat_id: int, username: str) -> Optional[int]:
-        """Найти ID по @username среди знакомых чату людей и администраторов."""
+        """Найти ID по @username среди знакомых чату людей, списков и журналов."""
         name = username.lstrip('@').strip()
         if not name:
             return None
-        row = self._query(chat_id, '''SELECT user_id FROM known_users
-            WHERE chat_id = ? AND username = ? COLLATE NOCASE
-            ORDER BY updated_at DESC LIMIT 1''', name).fetchone()
-        if row:
-            return row['user_id']
-        row = self._query(chat_id, '''SELECT user_id FROM admins
-            WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1''', name).fetchone()
-        return row['user_id'] if row else None
+        queries = (
+            '''SELECT user_id FROM known_users
+               WHERE chat_id = ? AND username = ? COLLATE NOCASE
+               ORDER BY updated_at DESC LIMIT 1''',
+            'SELECT user_id FROM admins WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1',
+            'SELECT user_id FROM whitelist WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1',
+            'SELECT user_id FROM blacklist WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1',
+            '''SELECT user_id FROM join_logs
+               WHERE chat_id = ? AND username = ? COLLATE NOCASE
+               ORDER BY created_at DESC, id DESC LIMIT 1''',
+        )
+        for query in queries:
+            row = self._query(chat_id, query, name).fetchone()
+            if row:
+                return row['user_id']
+        return None
 
     # ========================================================
     # L2 ADMIN GRANTS — права администратора Telegram, выданные ботом

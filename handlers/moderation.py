@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandObject
 
 from .access import is_guard
 from .cleanup import delete_later
+from .targets import resolve_username
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -57,9 +58,9 @@ async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db,
         parts = args.split(maxsplit=1)
         first = parts[0] if parts else ""
         if first.startswith('@') and len(first) > 1:
-            target_id = await db.find_user_by_username(chat_id, first)
+            target_id = await resolve_username(bot, db, chat_id, first)
             if target_id is None:
-                await message.answer("Не нашёл этого участника по @имени: Telegram не ищет людей по нику, а в группе я его ещё не видел. Ответь на его сообщение или укажи числовой ID.", parse_mode=None)
+                await message.answer("Не нашёл этого участника ни в Telegram, ни среди известных мне в группе. Ответь на его сообщение или укажи числовой ID.", parse_mode=None)
                 return None
             args = parts[1] if len(parts) > 1 else ""
         elif re.fullmatch(r"[1-9][0-9]{0,15}", first):

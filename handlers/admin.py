@@ -11,6 +11,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemo
 
 from .access import is_guard
 from .cleanup import delete_later
+from .targets import resolve_username
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ class _Target:
         return f"@{self.username}" if self.username else f"ID {self.id}"
 
 
-async def _target(message: types.Message, command: CommandObject, db, *, blacklist=False):
+async def _target(message: types.Message, command: CommandObject, bot: Bot, db, *, blacklist=False):
     """Цель: автор сообщения-ответа, числовой ID или известный чату @username."""
     words = (command.args or "").split()
     usage = f"/{command.command} ID" + (" [режим] [причина]" if blacklist else "")
@@ -99,12 +100,12 @@ async def _target(message: types.Message, command: CommandObject, db, *, blackli
     else:
         value = words.pop(0) if words else ""
         if value.startswith('@') and len(value) > 1:
-            found_id = await db.find_user_by_username(message.chat.id, value)
+            found_id = await resolve_username(bot, db, message.chat.id, value)
             if found_id is None:
                 await _say(
                     message,
-                    f"Не могу узнать {value} по одному @имени: Telegram не ищет людей по нику, "
-                    f"а в этой группе я его ещё не видел. Ответь на его сообщение командой "
+                    f"Не нашёл {value} ни в Telegram, ни среди известных мне участников этой группы. "
+                    f"Ответь на его сообщение командой "
                     f"/{command.command} или укажи числовой ID: {usage}."
                 )
                 return None
@@ -112,7 +113,7 @@ async def _target(message: types.Message, command: CommandObject, db, *, blackli
         elif value.isascii() and value.isdecimal() and len(value) <= 16 and 0 < int(value) < 2**52:
             user = _Target(int(value))
         else:
-            await _say(message, f"Ответь командой на сообщение участника, укажи числовой ID или @имя того, кого я уже видел в группе. Например: {usage}.")
+            await _say(message, f"Ответь командой на сообщение участника, укажи числовой ID или @имя — попробую найти его в Telegram. Например: {usage}.")
             return None
     if words and not blacklist:
         await _say(message, f"В ответе на сообщение достаточно /{command.command}. Без ответа напиши {usage}.")
@@ -132,7 +133,7 @@ async def cmd_refresh(message: types.Message, bot: Bot, db, config):
 async def cmd_blacklist(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config):
         return
-    parsed = await _target(message, command, db, blacklist=True)
+    parsed = await _target(message, command, bot, db, blacklist=True)
     if not parsed:
         return
     user, words = parsed
@@ -183,7 +184,7 @@ async def cmd_blacklist(message: types.Message, command: CommandObject, bot: Bot
 async def cmd_remove_blacklist(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config):
         return
-    parsed = await _target(message, command, db)
+    parsed = await _target(message, command, bot, db)
     if parsed:
         user, _ = parsed
         await db.remove_from_blacklist(user.id, chat_id=message.chat.id)
@@ -218,7 +219,7 @@ async def cmd_whitelist_list(message: types.Message, bot: Bot, db, config):
 async def cmd_promote2(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config, owner=True):
         return
-    parsed = await _target(message, command, db)
+    parsed = await _target(message, command, bot, db)
     if not parsed:
         return
     user, _ = parsed
@@ -273,7 +274,7 @@ async def cmd_promote2(message: types.Message, command: CommandObject, bot: Bot,
 async def cmd_remove_promote2(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config, owner=True):
         return
-    parsed = await _target(message, command, db)
+    parsed = await _target(message, command, bot, db)
     if not parsed:
         return
     user, _ = parsed
@@ -360,7 +361,7 @@ HELP_TEXT = (
     "/mute ID [срок] [причина] — ограничить переписку. Например, 15m, 1h или 1d; без срока — бессрочно.\n"
     "/kick ID [причина] — удалить без постоянной блокировки\n"
     "/ban ID [причина] — заблокировать\n"
-    "В ответе на сообщение участника не указывай ID. Можно указать @имя того, кого я уже видел в этой группе (или администратора).\n\n"
+    "В ответе на сообщение участника не указывай ID. Можно указать @имя — я поищу его среди известных участников и администраторов этой группы или запрошу в Telegram.\n\n"
     "/rules — прочесть правила группы\n"
     "/logs [all|join|moderation|mute] [1–50] — открыть журнал (до 50 записей на раздел)\n"
     "/help — получить эту памятку в личку\n\n"
