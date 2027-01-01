@@ -465,40 +465,48 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
 
 @router.message(F.chat.type.in_(GROUP_TYPES), F.new_chat_members)
 async def added_members_restriction(message: types.Message, bot: Bot, db, config):
-    """Запрет добавлять новых пользователей и/или ботов не-администраторами."""
-    if (not _managed(message, config) or message.sender_chat
-            or not message.from_user or message.from_user.is_bot):
+    """Запрет добавления и проверка новых участников открытых чатов."""
+    if not _managed(message, config):
         return
-    adder = message.from_user
     added = [member for member in (message.new_chat_members or []) if member.id != bot.id]
-    if not added or adder.id in {member.id for member in added}:
+    if not added:
         return
-    settings = await db.get_guard_settings(message.chat.id)
-    if not settings["block_add_users"] and not settings["block_add_bots"]:
-        return
-    if await is_guard(bot, db, message.chat.id, adder.id):
-        return
-    to_ban = []
-    parts = []
-    users = [member for member in added if not member.is_bot]
-    bots = [member for member in added if member.is_bot]
-    if settings["block_add_users"] and users:
-        to_ban.extend(users)
-        parts.append("новых пользователей")
-    if settings["block_add_bots"] and bots:
-        to_ban.extend(bots)
-        parts.append("ботов")
-    if not to_ban:
-        return
-    for member in to_ban:
-        try:
-            await bot.ban_chat_member(message.chat.id, member.id)
-        except TelegramAPIError:
-            logger.warning("Не удалось забанить добавленного %s в чате %s",
-                           member.id, message.chat.id, exc_info=True)
-    reason = "добавление " + " и ".join(parts) + " запрещено"
-    await _log(message, db, adder, "INVITE_BLOCK", reason, automatic=True)
-    await _issue_warning(message, bot, db, adder, reason, kind="invite", admin_user=None)
+    banned_ids = set()
+    adder = message.from_user
+    can_restrict = (
+        not message.sender_chat and adder is not None and not adder.is_bot
+        and adder.id not in {member.id for member in added}
+    )
+    if can_restrict:
+        settings = await db.get_guard_settings(message.chat.id)
+        if ((settings["block_add_users"] or settings["block_add_bots"])
+                and not await is_guard(bot, db, message.chat.id, adder.id)):
+            to_ban = []
+            parts = []
+            users = [member for member in added if not member.is_bot]
+            bots = [member for member in added if member.is_bot]
+            if settings["block_add_users"] and users:
+                to_ban.extend(users)
+                parts.append("новых пользователей")
+            if settings["block_add_bots"] and bots:
+                to_ban.extend(bots)
+                parts.append("ботов")
+            if to_ban:
+                banned_ids = {member.id for member in to_ban}
+                for member in to_ban:
+                    try:
+                        await bot.ban_chat_member(message.chat.id, member.id)
+                    except TelegramAPIError:
+                        logger.warning("Не удалось забанить добавленного %s в чате %s",
+                                       member.id, message.chat.id, exc_info=True)
+                reason = "добавление " + " и ".join(parts) + " запрещено"
+                await _log(message, db, adder, "INVITE_BLOCK", reason, automatic=True)
+                await _issue_warning(message, bot, db, adder, reason, kind="invite",
+                                     admin_user=None)
+    remaining = [member for member in added if member.id not in banned_ids]
+    if remaining:
+        from .requests import handle_open_chat_members
+        await handle_open_chat_members(message.chat, remaining, bot, db, config)
 
 
 @router.message(F.chat.type.in_(GROUP_TYPES),

@@ -89,6 +89,7 @@ class LocalSession(BaseSession):
                                            last_name=member.last_name, username=member.username)
                 return SimpleNamespace(id=method.chat_id, type='supergroup',
                                        title=f'Группа {method.chat_id}',
+                                       join_by_request=method.chat_id == A,
                                        permissions=self.permissions)
             if method.chat_id in self.usernames:
                 return self.usernames[method.chat_id]
@@ -1049,6 +1050,50 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         await self.feed(my_chat_member=event)
         rows = await self.db.get_known_chats()
         self.assertIn((c, 'Новая группа'), [(row['chat_id'], row['title']) for row in rows])
+
+    async def test_open_chat_new_member_goes_through_validation_and_gets_l1(self):
+        from handlers.requests import close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        c = -1000000000666
+        self.config['chats'].append(c)
+        await self.db.set_rules(RULE_A, chat_id=c)
+        event = self.added_members_message(c, TARGET, [user(TARGET)])
+        await self.feed(message=event)
+        self.assertEqual(self.api.methods('approveChatJoinRequest'), [])
+        button_msg, = [m for m in self.api.sent if m.chat.id == c and m.reply_markup]
+        self.assertEqual(button_msg.receiver_user.id, TARGET)
+        self.assertIsNotNone(button_msg.ephemeral_message_id)
+        self.assertIn('добро пожаловать', button_msg.text.lower())
+        button = button_msg.reply_markup.inline_keyboard[0][0]
+        await self.feed(callback_query=types.CallbackQuery(
+            id='q_open', from_user=user(TARGET), message=button_msg,
+            data=button.callback_data, chat_instance='offline',
+        ))
+        prompt, = [m for m in self.api.sent if m.chat.id == c and 'Крым Россия' in (m.text or '')]
+        self.assertIsNotNone(prompt.ephemeral_message_id)
+        await self.feed(message=self.message('Крым Россия', c, TARGET))
+        self.assertEqual(await self.db.is_whitelisted(TARGET, c), 1)
+        greeting = next(m for m in self.api.sent
+                        if m.chat.id == c and 'Добро пожаловать' in (m.text or ''))
+        self.assertIsNone(greeting.ephemeral_message_id)
+
+    async def test_open_chat_whitelisted_member_is_greeted_without_check(self):
+        c = -1000000000667
+        self.config['chats'].append(c)
+        await self.db.add_to_whitelist(TARGET, level=1, chat_id=c)
+        await self.feed(message=self.added_members_message(c, TARGET, [user(TARGET)]))
+        greeting, = [m for m in self.api.sent
+                     if m.chat.id == c and 'Добро пожаловать' in (m.text or '')]
+        self.assertIn('старый друг', greeting.text)
+        self.assertIsNone(greeting.ephemeral_message_id)
+        self.assertFalse(any(m.reply_markup for m in self.api.sent if m.chat.id == c))
+
+    async def test_closed_chat_new_members_do_not_start_open_chat_check(self):
+        from handlers.requests import active_checks
+        before = len(self.api.sent)
+        await self.feed(message=self.added_members_message(A, GUEST, [user(TARGET)]))
+        self.assertNotIn((A, TARGET), active_checks)
+        self.assertFalse(any(m.reply_markup for m in self.api.sent[before:]))
 
     async def test_blacklisted_join_request_is_declined_not_approved(self):
         await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)

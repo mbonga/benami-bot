@@ -258,6 +258,113 @@ def _arm_timer(check: Check, bot: Bot, db):
     check.task = asyncio.create_task(timer())
 
 
+async def _start_check(check: Check, bot: Bot, db, *, intro: str):
+    """Запустить двухфазную проверку и сохранить ссылки на её сообщения."""
+    await db.reset_attempts(check.user.id, chat_id=check.chat_id)
+    keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(text="Открыть правила", callback_data=f"{BUTTON}{check.chat_id}")
+    ]])
+    try:
+        msg = await send_ephemeral(
+            bot, check.chat_id, check.user.id,
+            f"{_mention(check.user)}, {intro} "
+            "Нажми кнопку ниже, чтобы прочитать правила и пройти проверку.",
+            parse_mode="HTML", reply_markup=keyboard,
+        )
+    except TelegramAPIError:
+        logger.warning("Не смог отправить кнопку проверки в чат %s пользователю %s",
+                       check.chat_id, check.user.id, exc_info=True)
+        await _fail_check(check, bot, db, "Не смог запустить проверку в чате")
+        return
+    check.button = _MsgRef.from_message(msg, receiver_user_id=check.user.id)
+    check.messages.append(check.button)
+    active_checks[check.key] = check
+    _arm_timer(check, bot, db)
+
+
+async def _remove_open_member(check: Check, chat: types.Chat, bot: Bot, db,
+                              reason: str, *, mode: str = "reject"):
+    """Убрать уже вступившего пользователя, не прошедшего чёрный список/CAS."""
+    try:
+        if chat.type == "supergroup":
+            await bot.unban_chat_member(check.chat_id, check.user.id, only_if_banned=False)
+        else:
+            await bot.ban_chat_member(check.chat_id, check.user.id)
+    except TelegramAPIError:
+        logger.warning("Не удалось удалить %s из открытого чата %s",
+                       check.user.id, check.chat_id, exc_info=True)
+    status = "REJECTED_AND_BANNED" if mode == "reject_and_ban" else "REJECTED"
+    await db.log_join(check.user.id, check.user.username, status, reason, bot.id,
+                      chat_id=check.chat_id)
+
+
+async def _handle_open_chat_member(chat: types.Chat, user: types.User,
+                                   bot: Bot, db, config):
+    chat_id = chat.id
+    check = Check(chat_id, user, chat.title or str(chat_id))
+    async with _lock(check.key):
+        old = active_checks.get(check.key)
+        if old:
+            await _discard(old, bot)
+        mode = await db.is_blacklisted(user.id, chat_id)
+        if mode in ("reject", "reject_and_ban"):
+            await _remove_open_member(check, chat, bot, db,
+                                      f"Чёрный список ({mode})", mode=mode)
+            return
+        cas = config.get("cas") or {}
+        if cas.get("enabled"):
+            flagged = await _check_cas_blacklist(
+                user.id, cas.get("api_key", ""), cas.get("url", ""),
+            )
+            if flagged is None:
+                await _remove_open_member(check, chat, bot, db,
+                                          "CAS недоступен; проверка не пройдена")
+                return
+            if flagged:
+                await _remove_open_member(check, chat, bot, db,
+                                          "Чёрный список CAS", mode="reject_and_ban")
+                return
+        level = await db.is_whitelisted(user.id, chat_id)
+        if level in (1, 2):
+            await db.log_join(user.id, user.username, "APPROVED",
+                              f"Авто (whitelist L{level}, вступил сам)", bot.id,
+                              chat_id=chat_id)
+            guard = level == 2 and await db.add_to_admins(user.id, user.username, chat_id=chat_id)
+            telegram_admin = guard and await _grant_l2_admin(check, bot, db, user)
+            await _greet(check, bot, greeting="junior" if level == 2 else "friend",
+                         telegram_admin=telegram_admin)
+            return
+        await db.log_join(user.id, user.username, "PENDING", "Вступил сам; проверка в чате",
+                          bot.id, chat_id=chat_id)
+        await _start_check(
+            check, bot, db,
+            intro=f"добро пожаловать в «{escape(check.title)}»! Я Бен-Ами, начальник стражи.",
+        )
+
+
+async def handle_open_chat_members(chat: types.Chat, members: list[types.User],
+                                   bot: Bot, db, config):
+    """Провести новых участников открытого чата через ту же проверку, что и заявки."""
+    if chat.type not in GROUP_TYPES or chat.id not in config.get("chats", []):
+        return
+    humans = [member for member in members if not member.is_bot and member.id != bot.id]
+    if not humans:
+        return
+    try:
+        info = await bot.get_chat(chat.id)
+    except TelegramAPIError:
+        logger.warning("Не удалось проверить тип вступления чата %s", chat.id, exc_info=True)
+        return
+    if getattr(info, "join_by_request", False):
+        return
+    for member in humans:
+        try:
+            await _handle_open_chat_member(chat, member, bot, db, config)
+        except Exception:
+            logger.exception("Не удалось проверить нового участника %s в чате %s",
+                             member.id, chat.id)
+
+
 @router.chat_join_request()
 async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config):
     if event.chat.id not in config.get("chats", []):
@@ -297,26 +404,10 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
         await bot.approve_chat_join_request(chat_id=chat_id, user_id=user.id)
         await db.log_join(user.id, user.username, "APPROVED", "Принят; проверка в чате",
                           bot.id, chat_id=chat_id)
-        await db.reset_attempts(user.id, chat_id=chat_id)
-        keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[
-            types.InlineKeyboardButton(text="Открыть правила", callback_data=f"{BUTTON}{chat_id}")
-        ]])
-        try:
-            msg = await send_ephemeral(
-                bot, chat_id, user.id,
-                f"{_mention(user)}, я принял тебя в «{escape(check.title)}». Я Бен-Ами, начальник стражи. "
-                f"Нажми кнопку ниже, чтобы прочитать правила и пройти проверку.",
-                parse_mode="HTML", reply_markup=keyboard,
-            )
-        except TelegramAPIError:
-            logger.warning("Не смог отправить кнопку проверки в чат %s пользователю %s",
-                           chat_id, user.id, exc_info=True)
-            await _fail_check(check, bot, db, "Не смог запустить проверку в чате")
-            return
-        check.button = _MsgRef.from_message(msg, receiver_user_id=user.id)
-        check.messages.append(check.button)
-        active_checks[check.key] = check
-        _arm_timer(check, bot, db)
+        await _start_check(
+            check, bot, db,
+            intro=f"я принял тебя в «{escape(check.title)}». Я Бен-Ами, начальник стражи.",
+        )
 
 
 @router.callback_query(F.data.startswith(BUTTON))
