@@ -190,9 +190,11 @@ async def _restore_permissions(bot: Bot, db, chat_id: int) -> bool:
 
 
 async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
-                       repeat_days: int = 7, now: Optional[datetime] = None) -> Optional[str]:
+                       repeat_days: int = 7, now: Optional[datetime] = None,
+                       force: bool = False) -> Optional[str]:
     """Открыть группу, восстановив сохранённые права; вернуть имя трека."""
-    if not await _restore_permissions(bot, db, chat_id):
+    restored = await _restore_permissions(bot, db, chat_id)
+    if not restored and not force:
         return None
     day = now.date() if now is not None else datetime.now(ZoneInfo(DEFAULT_TZ)).date()
     await _send_text(bot, chat_id, morning_message(day))
@@ -259,7 +261,8 @@ async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict]
                                      repeat_days=settings["repeat_days"])
             else:
                 await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
-                                   repeat_days=settings["repeat_days"], now=now)
+                                   repeat_days=settings["repeat_days"], now=now,
+                                   force=special_night_message(moment.date()) is not None)
             await db.mark_schedule_event(chat_id, action, day)
         except Exception:
             logger.exception("Не удалось выполнить расписание %s для чата %s", action, chat_id)

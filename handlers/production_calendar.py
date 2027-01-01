@@ -64,6 +64,10 @@ def morning_message(day: date) -> str:
     status = "рабочий день" if is_working_day(day) else "выходной"
     text = f"Доброго утра! Сегодня {format_date_ru(day)}, {weekday}, и, значит, {status}."
     greeting = holiday_greeting(day)
+    if not greeting and day.month == 1 and 9 <= day.day <= 13:
+        greeting = "С Новым годом!"
+    if not greeting and day == orthodox_easter(day.year):
+        greeting = "Христос воскрес! Со светлой Пасхой!"
     if greeting:
         text += f" {greeting}"
     return text
@@ -103,7 +107,7 @@ def special_night_message(day: date) -> str | None:
 def special_music_filename(day: date) -> str | None:
     if day.month == 1 and day.day in (1, 13):
         return NEW_YEAR_SONG
-    if day.month == 1 and day.day == 8:
+    if day.month == 1 and day.day == 7:
         return NATIVITY_SONG
     if day == orthodox_easter(day.year):
         return EASTER_SONG
@@ -112,10 +116,12 @@ def special_music_filename(day: date) -> str | None:
 
 def special_music_exclude(day: date) -> set[str]:
     """Какие праздничные треки нельзя брать в этот день (чтобы не играть чужой праздник)."""
-    if day.month == 1 and 1 <= day.day <= 13:
-        if day.day == 8:
-            return {NEW_YEAR_SONG, EASTER_SONG}
+    if day.month == 1 and day.day in (1, 13):
         return {NATIVITY_SONG, EASTER_SONG}
+    if day.month == 1 and day.day == 7:
+        return {NEW_YEAR_SONG, EASTER_SONG}
     if day == orthodox_easter(day.year):
         return {NEW_YEAR_SONG, NATIVITY_SONG}
+    if day.month == 1 and 1 <= day.day <= 13:
+        return {NEW_YEAR_SONG, NATIVITY_SONG, EASTER_SONG}
     return set()

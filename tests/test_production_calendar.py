@@ -41,6 +41,13 @@ class ProductionCalendarTests(unittest.TestCase):
         weekday = morning_message(date(2027, 1, 11))
         self.assertIn('11 января 2027 года, понедельник', weekday)
         self.assertIn('рабочий день', weekday)
+        self.assertIn('С Новым годом!', weekday)
+
+        late_holiday = morning_message(date(2027, 1, 9))
+        self.assertIn('С Новым годом!', late_holiday)
+
+        easter = morning_message(date(2027, 5, 2))
+        self.assertIn('Со светлой Пасхой', easter)
 
         day_off = morning_message(date(2026, 12, 31))
         self.assertIn('31 декабря 2026 года, четверг', day_off)
@@ -61,13 +68,16 @@ class ProductionCalendarTests(unittest.TestCase):
         self.assertIsNone(special_night_message(date(2027, 5, 3)))
         self.assertEqual(special_music_filename(date(2027, 1, 1)), NEW_YEAR_SONG)
         self.assertEqual(special_music_filename(date(2027, 1, 13)), NEW_YEAR_SONG)
-        self.assertEqual(special_music_filename(date(2027, 1, 8)), NATIVITY_SONG)
+        self.assertEqual(special_music_filename(date(2027, 1, 7)), NATIVITY_SONG)
+        self.assertIsNone(special_music_filename(date(2027, 1, 8)))
         self.assertEqual(special_music_filename(date(2027, 5, 2)), EASTER_SONG)
         self.assertIsNone(special_music_filename(date(2027, 1, 2)))
         self.assertEqual(special_music_exclude(date(2027, 1, 2)),
-                         {NATIVITY_SONG, EASTER_SONG})
-        self.assertEqual(special_music_exclude(date(2027, 1, 8)),
+                         {NEW_YEAR_SONG, NATIVITY_SONG, EASTER_SONG})
+        self.assertEqual(special_music_exclude(date(2027, 1, 7)),
                          {NEW_YEAR_SONG, EASTER_SONG})
+        self.assertEqual(special_music_exclude(date(2027, 1, 8)),
+                         {NEW_YEAR_SONG, NATIVITY_SONG, EASTER_SONG})
         self.assertEqual(special_music_exclude(date(2027, 5, 2)),
                          {NEW_YEAR_SONG, NATIVITY_SONG})
 

@@ -161,7 +161,10 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 1, 1, 7, 0, 5, tzinfo=MSK))
         self.assertEqual(self.bot.permission_calls, [])
-        self.assertEqual(len(self.bot.audio_titles), 1)
+        self.assertEqual(self.bot.audio_titles[-1], 'm')
+        self.assertIn('Доброго утра!', self.bot.text_messages[-1][1])
+        self.assertIn('С Новым годом!', self.bot.text_messages[-1][1])
+        self.assertEqual(len(self.bot.audio_titles), 2)
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 1, 13, 0, 0, 5, tzinfo=MSK))
         self.assertIn('С Новым годом', self.bot.text_messages[-1][1])
@@ -180,12 +183,17 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
                                 now=datetime(2027, 1, 7, 0, 0, 5, tzinfo=MSK))
         self.assertEqual(self.bot.permission_calls, [])
         self.assertIn('С Рождеством Христовым', self.bot.text_messages[-1][1])
-        self.assertIn(self.bot.audio_titles[-1],
-                      {'1 - С первого по тринадцатое', 'special-other'})
+        self.assertEqual(self.bot.audio_titles[-1], '2 - Богородице Дево_ радуйся')
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 7, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.audio_titles[-1], 'm')
+        self.assertIn('С Рождеством Христовым!', self.bot.text_messages[-1][1])
         await self.db.mark_schedule_event(A, 'unlock', '2027-01-07')
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 1, 8, 0, 0, 5, tzinfo=MSK))
-        self.assertIn('2 - Богородице Дево_ радуйся', self.bot.audio_titles[-1])
+        self.assertNotIn(self.bot.audio_titles[-1],
+                         {'1 - С первого по тринадцатое', '2 - Богородице Дево_ радуйся',
+                          '23 - Христос воскресе'})
         self.assertEqual(self.bot.permission_calls, [])
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 5, 2, 0, 0, 5, tzinfo=MSK))
@@ -194,7 +202,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Со светлой Пасхой', self.bot.text_messages[-1][1])
         self.assertEqual(self.bot.audio_titles[-1], '23 - Христос воскресе')
 
-    async def test_new_year_holiday_night_does_not_play_christmas_or_easter_song(self):
+    async def test_new_year_holiday_night_does_not_play_special_tracks(self):
         config = {
             'chats': [A],
             'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
@@ -207,8 +215,13 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
                                 now=datetime(2027, 1, 2, 0, 0, 5, tzinfo=MSK))
         self.assertEqual(self.bot.permission_calls, [])
         self.assertIn('С Новым годом', self.bot.text_messages[-1][1])
-        self.assertIn(self.bot.audio_titles[-1],
-                      {'1 - С первого по тринадцатое', 'special-other'})
+        self.assertEqual(self.bot.audio_titles[-1], 'special-other')
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 2, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.audio_titles[-1], 'm')
+        self.assertIn('Доброго утра!', self.bot.text_messages[-1][1])
+        self.assertIn('С Новым годом!', self.bot.text_messages[-1][1])
+        self.assertEqual(self.bot.permission_calls, [])
 
 
 if __name__ == '__main__':
