@@ -1095,6 +1095,28 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((A, TARGET), active_checks)
         self.assertFalse(any(m.reply_markup for m in self.api.sent[before:]))
 
+    async def test_chat_member_join_starts_open_chat_validation_once(self):
+        from handlers.requests import active_checks, close_checks
+        self.addAsyncCleanup(close_checks, self.bot)
+        c = -1000000000668
+        self.config['chats'].append(c)
+        await self.db.set_rules(RULE_A, chat_id=c)
+        event = types.ChatMemberUpdated(
+            chat=chat(c), from_user=user(TARGET), date=NOW,
+            old_chat_member=types.ChatMemberLeft(user=user(TARGET)),
+            new_chat_member=types.ChatMemberMember(user=user(TARGET)),
+        )
+        await self.feed(chat_member=event)
+        self.assertIn((c, TARGET), active_checks)
+        buttons = [m for m in self.api.sent if m.chat.id == c and m.reply_markup]
+        self.assertEqual(len(buttons), 1)
+        self.assertEqual(buttons[0].receiver_user.id, TARGET)
+        self.assertIsNotNone(buttons[0].ephemeral_message_id)
+        # То же вступление может прийти ещё и сервисным new_chat_members.
+        await self.feed(message=self.added_members_message(c, TARGET, [user(TARGET)]))
+        buttons = [m for m in self.api.sent if m.chat.id == c and m.reply_markup]
+        self.assertEqual(len(buttons), 1)
+
     async def test_blacklisted_join_request_is_declined_not_approved(self):
         await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)
         await self.request()

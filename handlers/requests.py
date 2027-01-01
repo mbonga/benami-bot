@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from html import escape
 from urllib.parse import urlsplit
@@ -71,6 +72,8 @@ class Check:
 
 
 active_checks: dict[tuple[int, int], Check] = {}
+_recent_open_joins: dict[tuple[int, int], float] = {}
+OPEN_JOIN_DEDUP_SECONDS = 120
 # Удерживаем блокировку с начала решения до конца сетевых вызовов; разные
 # заявки не ждут друг друга. Не копим замки для закончившихся заявок.
 _locks: WeakValueDictionary = WeakValueDictionary()
@@ -78,6 +81,25 @@ _locks: WeakValueDictionary = WeakValueDictionary()
 
 def _lock(key):
     return _locks.setdefault(key, asyncio.Lock())
+
+
+def _claim_open_join(chat_id: int, user_id: int) -> bool:
+    """Не запускать вторую проверку, если пришли и message, и chat_member."""
+    now = time.monotonic()
+    cutoff = now - OPEN_JOIN_DEDUP_SECONDS
+    for key, seen_at in list(_recent_open_joins.items()):
+        if seen_at <= cutoff:
+            _recent_open_joins.pop(key, None)
+    key = (chat_id, user_id)
+    if key in _recent_open_joins:
+        return False
+    _recent_open_joins[key] = now
+    return True
+
+
+def suppress_open_join(chat_id: int, user_id: int):
+    """Пометить вступление как уже обработанное (например, участник сразу забанен)."""
+    _recent_open_joins[(chat_id, user_id)] = time.monotonic()
 
 
 def _mention(user: types.User) -> str:
@@ -345,24 +367,59 @@ async def _handle_open_chat_member(chat: types.Chat, user: types.User,
 async def handle_open_chat_members(chat: types.Chat, members: list[types.User],
                                    bot: Bot, db, config):
     """Провести новых участников открытого чата через ту же проверку, что и заявки."""
+    for member in members:
+        await handle_open_chat_join(chat, member, bot, db, config)
+
+
+async def handle_open_chat_join(chat: types.Chat, user: types.User,
+                                bot: Bot, db, config):
+    """Проверить одного нового участника открытого чата (без дублей)."""
     if chat.type not in GROUP_TYPES or chat.id not in config.get("chats", []):
         return
-    humans = [member for member in members if not member.is_bot and member.id != bot.id]
-    if not humans:
+    if user.is_bot or user.id == bot.id:
+        return
+    if not _claim_open_join(chat.id, user.id):
         return
     try:
         info = await bot.get_chat(chat.id)
+        if getattr(info, "join_by_request", False):
+            return
     except TelegramAPIError:
         logger.warning("Не удалось проверить тип вступления чата %s", chat.id, exc_info=True)
         return
-    if getattr(info, "join_by_request", False):
-        return
-    for member in humans:
-        try:
-            await _handle_open_chat_member(chat, member, bot, db, config)
-        except Exception:
-            logger.exception("Не удалось проверить нового участника %s в чате %s",
-                             member.id, chat.id)
+    try:
+        await _handle_open_chat_member(chat, user, bot, db, config)
+    except Exception:
+        logger.exception("Не удалось проверить нового участника %s в чате %s",
+                         user.id, chat.id)
+
+
+async def handle_chat_member_event(event: types.ChatMemberUpdated, bot: Bot, db, config):
+    """Надёжный источник вступлений для админ-ботов: переход left/kicked → member."""
+    new = event.new_chat_member
+    old = event.old_chat_member
+    new_status = str(new.status)
+    old_status = str(old.status)
+    new_member = (new_status in {"member", "administrator", "creator"}
+                  or (new_status == "restricted" and bool(getattr(new, "is_member", False))))
+    old_member = (old_status in {"member", "administrator", "creator"}
+                  or (old_status == "restricted" and bool(getattr(old, "is_member", False))))
+    if new_member and not old_member:
+        await handle_open_chat_join(event.chat, new.user, bot, db, config)
+
+
+@router.chat_member()
+async def chat_member_join(event: types.ChatMemberUpdated, bot: Bot, db, config):
+    await handle_chat_member_event(event, bot, db, config)
+
+
+async def discard_open_check(chat_id: int, user_id: int, bot: Bot):
+    """Снять активную проверку, если участника всё же забанили/убрали."""
+    check = active_checks.get((chat_id, user_id))
+    if check is not None:
+        async with _lock(check.key):
+            if active_checks.get(check.key) is check:
+                await _discard(check, bot)
 
 
 @router.chat_join_request()

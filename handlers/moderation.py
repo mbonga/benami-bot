@@ -499,6 +499,10 @@ async def added_members_restriction(message: types.Message, bot: Bot, db, config
                     except TelegramAPIError:
                         logger.warning("Не удалось забанить добавленного %s в чате %s",
                                        member.id, message.chat.id, exc_info=True)
+                from .requests import discard_open_check, suppress_open_join
+                for member in to_ban:
+                    suppress_open_join(message.chat.id, member.id)
+                    await discard_open_check(message.chat.id, member.id, bot)
                 reason = "добавление " + " и ".join(parts) + " запрещено"
                 await _log(message, db, adder, "INVITE_BLOCK", reason, automatic=True)
                 await _issue_warning(message, bot, db, adder, reason, kind="invite",
