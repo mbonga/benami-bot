@@ -5,7 +5,8 @@ from datetime import date
 
 from handlers.production_calendar import (
     EASTER_SONG, NATIVITY_SONG, NEW_YEAR_SONG, holiday_greeting, is_working_day,
-    morning_message, orthodox_easter, special_music_filename, special_night_message,
+    morning_message, orthodox_easter, special_music_exclude, special_music_filename,
+    special_night_message,
 )
 
 
@@ -63,6 +64,12 @@ class ProductionCalendarTests(unittest.TestCase):
         self.assertEqual(special_music_filename(date(2027, 1, 8)), NATIVITY_SONG)
         self.assertEqual(special_music_filename(date(2027, 5, 2)), EASTER_SONG)
         self.assertIsNone(special_music_filename(date(2027, 1, 2)))
+        self.assertEqual(special_music_exclude(date(2027, 1, 2)),
+                         {NATIVITY_SONG, EASTER_SONG})
+        self.assertEqual(special_music_exclude(date(2027, 1, 8)),
+                         {NEW_YEAR_SONG, EASTER_SONG})
+        self.assertEqual(special_music_exclude(date(2027, 5, 2)),
+                         {NEW_YEAR_SONG, NATIVITY_SONG})
 
 
 if __name__ == '__main__':

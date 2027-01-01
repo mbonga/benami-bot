@@ -108,3 +108,14 @@ def special_music_filename(day: date) -> str | None:
     if day == orthodox_easter(day.year):
         return EASTER_SONG
     return None
+
+
+def special_music_exclude(day: date) -> set[str]:
+    """Какие праздничные треки нельзя брать в этот день (чтобы не играть чужой праздник)."""
+    if day.month == 1 and 1 <= day.day <= 13:
+        if day.day == 8:
+            return {NEW_YEAR_SONG, EASTER_SONG}
+        return {NATIVITY_SONG, EASTER_SONG}
+    if day == orthodox_easter(day.year):
+        return {NEW_YEAR_SONG, NATIVITY_SONG}
+    return set()

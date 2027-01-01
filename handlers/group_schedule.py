@@ -13,7 +13,8 @@ from aiogram import Bot, types
 from aiogram.exceptions import TelegramAPIError
 
 from .production_calendar import (
-    NIGHT_MESSAGE, morning_message, special_music_filename, special_night_message,
+    NIGHT_MESSAGE, morning_message, special_music_exclude, special_music_filename,
+    special_night_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ def _permissions_dict(permissions) -> Optional[dict]:
 
 
 async def _send_random_music(bot: Bot, db, chat_id: int, kind: str, directory: Path,
-                             repeat_days: int) -> Optional[str]:
+                             repeat_days: int, exclude: Optional[set[str]] = None) -> Optional[str]:
     try:
         files = sorted(
             path for path in directory.iterdir()
@@ -107,8 +108,10 @@ async def _send_random_music(bot: Bot, db, chat_id: int, kind: str, directory: P
     except OSError:
         logger.warning("Папка с музыкой %s недоступна", directory)
         return None
+    if exclude:
+        files = [path for path in files if path.name not in exclude]
     if not files:
-        logger.warning("В папке %s нет аудиофайлов", directory)
+        logger.warning("В папке %s нет подходящих аудиофайлов", directory)
         return None
     recent = set(await db.recent_music_filenames(chat_id, kind, repeat_days)) if repeat_days > 0 else set()
     candidates = [path for path in files if path.name not in recent]
@@ -127,11 +130,13 @@ async def _send_random_music(bot: Bot, db, chat_id: int, kind: str, directory: P
 
 
 async def _send_specific_music(bot: Bot, db, chat_id: int, kind: str, directory: Path,
-                               filename: str, repeat_days: int) -> Optional[str]:
+                               filename: str, repeat_days: int,
+                               exclude: Optional[set[str]] = None) -> Optional[str]:
     path = directory / filename
     if not path.is_file():
         logger.warning("Файл %s не найден в %s; беру случайный трек", filename, directory)
-        return await _send_random_music(bot, db, chat_id, kind, directory, repeat_days)
+        return await _send_random_music(bot, db, chat_id, kind, directory, repeat_days,
+                                        exclude=exclude)
     try:
         await bot.send_audio(chat_id, audio=types.FSInputFile(str(path)), title=path.stem)
     except TelegramAPIError:
@@ -201,11 +206,13 @@ async def special_night_group(bot: Bot, db, chat_id: int, *, day: date, special_
     greeting = special_night_message(day)
     if greeting:
         await _send_text(bot, chat_id, greeting)
+    exclude = special_music_exclude(day)
     filename = special_music_filename(day)
     if filename:
         return await _send_specific_music(bot, db, chat_id, "special", special_dir,
-                                          filename, repeat_days)
-    return await _send_random_music(bot, db, chat_id, "special", special_dir, repeat_days)
+                                          filename, repeat_days, exclude=exclude)
+    return await _send_random_music(bot, db, chat_id, "special", special_dir, repeat_days,
+                                    exclude=exclude)
 
 
 def _latest_boundary(now: datetime, settings: dict):

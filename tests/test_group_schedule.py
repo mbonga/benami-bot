@@ -181,8 +181,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.permission_calls, [])
         self.assertIn('С Рождеством Христовым', self.bot.text_messages[-1][1])
         self.assertIn(self.bot.audio_titles[-1],
-                      {'1 - С первого по тринадцатое', 'special-other',
-                       '2 - Богородице Дево_ радуйся', '23 - Христос воскресе'})
+                      {'1 - С первого по тринадцатое', 'special-other'})
         await self.db.mark_schedule_event(A, 'unlock', '2027-01-07')
         await run_schedule_once(self.bot, self.db, config, settings,
                                 now=datetime(2027, 1, 8, 0, 0, 5, tzinfo=MSK))
@@ -194,6 +193,22 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.db.get_chat_lock(A))
         self.assertIn('Со светлой Пасхой', self.bot.text_messages[-1][1])
         self.assertEqual(self.bot.audio_titles[-1], '23 - Христос воскресе')
+
+    async def test_new_year_holiday_night_does_not_play_christmas_or_easter_song(self):
+        config = {
+            'chats': [A],
+            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2027, 1, 2, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertIn('С Новым годом', self.bot.text_messages[-1][1])
+        self.assertIn(self.bot.audio_titles[-1],
+                      {'1 - С первого по тринадцатое', 'special-other'})
 
 
 if __name__ == '__main__':
