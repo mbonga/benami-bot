@@ -25,7 +25,12 @@ async def resolve_username(bot: Bot, db, chat_id: int, username: str) -> int | N
     if getattr(chat, 'type', None) != 'private':
         return None
     try:
-        await db.remember_user(chat.id, name, chat_id)
+        await db.remember_user(
+            chat.id, getattr(chat, 'username', None) or name, chat_id,
+            first_name=getattr(chat, 'first_name', None),
+            last_name=getattr(chat, 'last_name', None),
+            language_code=getattr(chat, 'language_code', None),
+        )
     except Exception:
         logger.debug("Не удалось запомнить username %s", name, exc_info=True)
     return chat.id

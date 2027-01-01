@@ -323,6 +323,7 @@ async def _remove_open_member(check: Check, chat: types.Chat, bot: Bot, db,
 async def _handle_open_chat_member(chat: types.Chat, user: types.User,
                                    bot: Bot, db, config):
     chat_id = chat.id
+    await db.remember_user_object(user, chat_id)
     check = Check(chat_id, user, chat.title or str(chat_id))
     async with _lock(check.key):
         old = active_checks.get(check.key)
@@ -428,6 +429,7 @@ async def handle_join_request(event: types.ChatJoinRequest, bot: Bot, db, config
         return
     chat_id = event.chat.id
     user = event.from_user
+    await db.remember_user_object(user, chat_id)
     check = Check(chat_id, user, event.chat.title or str(chat_id))
     async with _lock(check.key):
         old = active_checks.get(check.key)

@@ -19,9 +19,11 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 8
+_SCHEMA_VERSION = 9
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+    first_name TEXT, last_name TEXT, language_code TEXT,
+    is_premium INTEGER NOT NULL DEFAULT 0, is_bot INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
 _KNOWN_USERS_INDEX = 'CREATE INDEX known_users_name ON known_users(chat_id, username COLLATE NOCASE)'
 _L2_ADMINS_TABLE = '''CREATE TABLE l2_admins (
@@ -189,6 +191,24 @@ class Database:
                     conn.execute('PRAGMA user_version = 8')
                     version = 8
                     logger.info('База данных обновлена до версии 8')
+                if app == _APPLICATION_ID and version == 8:
+                    # v8 → v9: расширенный профиль пользователей для журналов.
+                    existing = {row[1] for row in conn.execute('PRAGMA table_info(known_users)')}
+                    if not existing:
+                        conn.execute(_KNOWN_USERS_TABLE)
+                        conn.execute(_KNOWN_USERS_INDEX)
+                    else:
+                        for column, definition in (
+                            ('first_name', 'TEXT'), ('last_name', 'TEXT'),
+                            ('language_code', 'TEXT'),
+                            ('is_premium', 'INTEGER NOT NULL DEFAULT 0'),
+                            ('is_bot', 'INTEGER NOT NULL DEFAULT 0'),
+                        ):
+                            if column not in existing:
+                                conn.execute(f'ALTER TABLE known_users ADD COLUMN {column} {definition}')
+                    conn.execute('PRAGMA user_version = 9')
+                    version = 9
+                    logger.info('База данных обновлена до версии 9')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -332,14 +352,44 @@ class Database:
     # KNOWN USERS — кэш участников для поиска по @username в этом чате
     # ========================================================
 
-    async def remember_user(self, user_id: int, username: Optional[str], chat_id: int):
-        """Запомнить актуальный username участника, виденного в группе."""
-        if not username:
-            return
-        self._query(chat_id, '''INSERT INTO known_users (chat_id, user_id, username, updated_at)
-            VALUES (?, ?, ?, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET
-            username = excluded.username, updated_at = excluded.updated_at''',
-            user_id, username.lstrip('@'), _now())
+    async def remember_user(self, user_id: int, username: Optional[str], chat_id: int,
+                            *, first_name: Optional[str] = None,
+                            last_name: Optional[str] = None,
+                            language_code: Optional[str] = None,
+                            is_premium: bool = False, is_bot: bool = False):
+        """Запомнить/обновить профиль участника, виденного в группе."""
+        self._query(chat_id, '''INSERT INTO known_users
+            (chat_id, user_id, username, first_name, last_name, language_code,
+             is_premium, is_bot, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET
+            username = CASE WHEN excluded.username <> '' THEN excluded.username
+                            ELSE known_users.username END,
+            first_name = COALESCE(excluded.first_name, known_users.first_name),
+            last_name = COALESCE(excluded.last_name, known_users.last_name),
+            language_code = COALESCE(excluded.language_code, known_users.language_code),
+            is_premium = excluded.is_premium, is_bot = excluded.is_bot,
+            updated_at = excluded.updated_at''',
+                    user_id, username.lstrip('@') if username else '',
+                    first_name, last_name, language_code,
+                    1 if is_premium else 0, 1 if is_bot else 0, _now())
+
+    async def remember_user_object(self, user, chat_id: int):
+        """Сохранить все доступные поля Telegram User."""
+        await self.remember_user(
+            user.id, getattr(user, 'username', None), chat_id,
+            first_name=getattr(user, 'first_name', None),
+            last_name=getattr(user, 'last_name', None),
+            language_code=getattr(user, 'language_code', None),
+            is_premium=bool(getattr(user, 'is_premium', False)),
+            is_bot=bool(getattr(user, 'is_bot', False)),
+        )
+
+    async def get_known_user(self, user_id: int, chat_id: int) -> Optional[dict]:
+        row = self._query(
+            chat_id, 'SELECT * FROM known_users WHERE chat_id = ? AND user_id = ?',
+            user_id,
+        ).fetchone()
+        return dict(row) if row else None
 
     async def find_user_by_username(self, chat_id: int, username: str) -> Optional[int]:
         """Найти ID по @username среди знакомых чату людей, списков и журналов."""
@@ -414,11 +464,24 @@ class Database:
             VALUES (?, ?, ?, ?, ?, ?, ?)''', user_id, username, action, reason, admin_id, _now())
 
     async def get_join_logs(self, chat_id: int, limit: int = 50) -> list:
-        return self._query(chat_id, 'SELECT * FROM join_logs WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
+        return self._query(chat_id, '''SELECT join_logs.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM join_logs LEFT JOIN known_users ku
+              ON ku.chat_id = join_logs.chat_id AND ku.user_id = join_logs.user_id
+            WHERE join_logs.chat_id = ? ORDER BY join_logs.created_at DESC, join_logs.id DESC
+            LIMIT ?''', limit).fetchall()
 
     async def get_join_logs_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
-        return self._query(chat_id, '''SELECT * FROM join_logs
-            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+        return self._query(chat_id, '''SELECT join_logs.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM join_logs LEFT JOIN known_users ku
+              ON ku.chat_id = join_logs.chat_id AND ku.user_id = join_logs.user_id
+            WHERE join_logs.chat_id = ? AND join_logs.created_at >= ?
+            ORDER BY join_logs.created_at DESC, join_logs.id DESC LIMIT ?''',
                            since, limit).fetchall()
 
     async def log_moderation(self, user_id: int, username: Optional[str], action: str,
@@ -428,11 +491,25 @@ class Database:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)''', user_id, username, action, reason, admin_id, message_id, _now())
 
     async def get_moderation_logs(self, chat_id: int, limit: int = 50) -> list:
-        return self._query(chat_id, 'SELECT * FROM moderation_logs WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
+        return self._query(chat_id, '''SELECT moderation_logs.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM moderation_logs LEFT JOIN known_users ku
+              ON ku.chat_id = moderation_logs.chat_id AND ku.user_id = moderation_logs.user_id
+            WHERE moderation_logs.chat_id = ?
+            ORDER BY moderation_logs.created_at DESC, moderation_logs.id DESC LIMIT ?''',
+                           limit).fetchall()
 
     async def get_moderation_logs_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
-        return self._query(chat_id, '''SELECT * FROM moderation_logs
-            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+        return self._query(chat_id, '''SELECT moderation_logs.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM moderation_logs LEFT JOIN known_users ku
+              ON ku.chat_id = moderation_logs.chat_id AND ku.user_id = moderation_logs.user_id
+            WHERE moderation_logs.chat_id = ? AND moderation_logs.created_at >= ?
+            ORDER BY moderation_logs.created_at DESC, moderation_logs.id DESC LIMIT ?''',
                            since, limit).fetchall()
 
     async def log_mute(self, user_id: int, username: Optional[str], muted_until: Optional[str],
@@ -441,11 +518,25 @@ class Database:
             VALUES (?, ?, ?, ?, ?, ?, ?)''', user_id, username, muted_until, reason, admin_id, _now())
 
     async def get_mute_log(self, chat_id: int, limit: int = 50) -> list:
-        return self._query(chat_id, 'SELECT * FROM mute_log WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
+        return self._query(chat_id, '''SELECT mute_log.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM mute_log LEFT JOIN known_users ku
+              ON ku.chat_id = mute_log.chat_id AND ku.user_id = mute_log.user_id
+            WHERE mute_log.chat_id = ?
+            ORDER BY mute_log.created_at DESC, mute_log.id DESC LIMIT ?''',
+                           limit).fetchall()
 
     async def get_mute_log_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
-        return self._query(chat_id, '''SELECT * FROM mute_log
-            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+        return self._query(chat_id, '''SELECT mute_log.*,
+                ku.first_name AS user_first_name, ku.last_name AS user_last_name,
+                ku.username AS user_known_username, ku.language_code AS user_language_code,
+                ku.is_premium AS user_is_premium, ku.is_bot AS user_is_bot
+            FROM mute_log LEFT JOIN known_users ku
+              ON ku.chat_id = mute_log.chat_id AND ku.user_id = mute_log.user_id
+            WHERE mute_log.chat_id = ? AND mute_log.created_at >= ?
+            ORDER BY mute_log.created_at DESC, mute_log.id DESC LIMIT ?''',
                            since, limit).fetchall()
 
     # ========================================================

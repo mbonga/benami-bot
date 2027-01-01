@@ -167,33 +167,60 @@ async def _resolve_whois_user(message: types.Message, command: CommandObject,
     target, _ = parsed
     replied = message.reply_to_message
     if replied is not None and replied.from_user and replied.from_user.id == target.id:
+        await db.remember_user_object(replied.from_user, message.chat.id)
         return replied.from_user
     try:
         chat = await bot.get_chat(target.id)
     except TelegramAPIError:
         chat = None
-    username = target.username or getattr(chat, "username", None)
-    first_name = getattr(chat, "first_name", None) or username or f"ID {target.id}"
-    return types.User(
+    known = await db.get_known_user(target.id, message.chat.id) or {}
+    username = (target.username or getattr(chat, "username", None)
+                or known.get("username") or None)
+    first_name = (getattr(chat, "first_name", None) or known.get("first_name")
+                  or username or f"ID {target.id}")
+    user = types.User(
         id=target.id, is_bot=target.is_bot, first_name=first_name,
-        last_name=getattr(chat, "last_name", None), username=username,
+        last_name=getattr(chat, "last_name", None) or known.get("last_name"),
+        username=username,
+        language_code=getattr(chat, "language_code", None) or known.get("language_code"),
     )
+    await db.remember_user_object(user, message.chat.id)
+    return user
 
 
 async def _send_user_card(message: types.Message, bot: Bot, db, user: types.User):
     chat_id = message.chat.id
+    await db.remember_user_object(user, chat_id)
+    known = await db.get_known_user(user.id, chat_id) or {}
     entry = await db.get_whitelist_entry(user.id, chat_id)
     warnings = await db.count_active_warnings(user.id, chat_id)
     limit = int((await db.get_guard_settings(chat_id))["warn_limit"])
-    username = getattr(user, "username", None)
+    username = getattr(user, "username", None) or known.get("username") or None
     name_line = f"Имя: {_html_name(user)}"
     if username:
         name_line += f" (@{escape(username, quote=False)})"
+    try:
+        member = await bot.get_chat_member(chat_id, user.id)
+        member_status = str(member.status)
+    except TelegramAPIError:
+        member_status = None
+    if member_status == "creator":
+        chat_status = "владелец"
+    elif member_status == "administrator":
+        chat_status = "администратор"
+    elif entry:
+        chat_status = f"в белом списке (L{entry['level']})"
+    else:
+        chat_status = "нет"
     lines = [
         "🛡️ Доклад стражи Бен-Ами:",
         name_line,
         f"ID: {user.id}",
+        f"Статус в чате: {chat_status}",
     ]
+    language = getattr(user, "language_code", None) or known.get("language_code")
+    if language:
+        lines.append(f"Язык: {escape(language, quote=False)}")
     if entry:
         lines.append(f"Белый список: L{entry['level']} с {_log_date(entry['added_at'])}")
     else:
@@ -684,6 +711,21 @@ def _log_date(value: str) -> str:
         return str(value)
 
 
+def _log_user_label(row) -> str:
+    first = (row["user_first_name"] or "").strip()
+    last = (row["user_last_name"] or "").strip()
+    name = " ".join(part for part in (first, last) if part)
+    username = row["user_known_username"] or row["username"]
+    username = username.lstrip("@") if username else ""
+    if name and username:
+        return f"{name} (@{username}) — ID {row['user_id']}"
+    if name:
+        return f"{name} — ID {row['user_id']}"
+    if username:
+        return f"@{username} — ID {row['user_id']}"
+    return f"ID {row['user_id']}"
+
+
 @router.message(Command("logs"))
 async def cmd_logs(message: types.Message, command: CommandObject, bot: Bot, db, config):
     if not await _allowed(message, bot, db, config):
@@ -725,7 +767,7 @@ async def cmd_logs(message: types.Message, command: CommandObject, bot: Bot, db,
         reason_text = f" — {reason}" if reason else ""
         lines.append(
             f"• {_log_time(row['created_at'])} · "
-            f"{_Target(row['user_id'], row['username']).label}: {label}{reason_text}"
+            f"{_log_user_label(row)}: {label}{reason_text}"
         )
     await _say_ephemeral(
         message, bot,

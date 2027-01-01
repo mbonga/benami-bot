@@ -968,6 +968,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<a href="tg://user?id=22222">Анна</a>', whoami)
         self.assertIn('@user22222', whoami)
         self.assertIn('ID: 22222', whoami)
+        self.assertIn('Статус в чате: в белом списке (L1)', whoami)
         self.assertRegex(whoami, r'L1 с \d{2}\.\d{2}\.\d{4}')
         self.assertIn('Действующих предупреждений: 1 из 4', whoami)
         own_msg = next(m for m in reversed(self.api.sent)
@@ -990,6 +991,31 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Анна', numeric)
         denied = await self.say('/whois 22222', A, GUEST)
         self.assertIn('страж', denied.lower())
+
+    async def test_whoami_reports_owner_admin_listed_and_none(self):
+        owner_card = await self.say('/whoami', A, OWNER)
+        self.assertIn('Статус в чате: владелец', owner_card)
+        self.assertIn('ID: 11111', owner_card)
+        await self.db.add_to_whitelist(GUEST, level=1, chat_id=A)
+        guest_card = await self.say('/whoami', A, GUEST)
+        self.assertIn('Статус в чате: в белом списке (L1)', guest_card)
+        none_card = await self.say('/whoami', A, BOT_OWNER)
+        self.assertIn('Статус в чате: нет', none_card)
+        self.api.staff[(A, TARGET)] = SimpleNamespace(status='administrator', user=user(TARGET))
+        admin_card = await self.say('/whois 33333', A, OWNER)
+        self.assertIn('Статус в чате: администратор', admin_card)
+
+    async def test_logs_show_full_user_info_from_users_database(self):
+        anna = types.User(id=77777, first_name='Анна', last_name='Иванова',
+                          username='anna_ivanova', is_bot=False)
+        await self.db.remember_user_object(anna, A)
+        await self.db.log_moderation(anna.id, None, 'WARN', 'первая причина', chat_id=A)
+        boris = types.User(id=88888, first_name='Борис', is_bot=False)
+        await self.db.remember_user_object(boris, A)
+        await self.db.log_moderation(boris.id, 'old_boris', 'WARN', 'вторая причина', chat_id=A)
+        text = await self.say('/logs moderation 1', A, OWNER)
+        self.assertIn('Анна Иванова (@anna_ivanova) — ID 77777', text)
+        self.assertIn('Борис (@old_boris) — ID 88888', text)
 
     async def test_chats_lists_working_and_problem_chats_for_owner_only(self):
         c = -1000000000999

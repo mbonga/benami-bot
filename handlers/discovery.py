@@ -72,11 +72,11 @@ class ChatDiscoveryMiddleware(BaseMiddleware):
                         logger.warning('Не удалось сразу обновить админов группы %s', chat.id,
                                        exc_info=True)
 
-        # Запоминаем username участников, чтобы /promote2 @username мог найти их по ID.
+        # Запоминаем профиль участников, чтобы /promote2 @username и /logs знали больше данных.
         if (known_group and chat.id in chats and db is not None
-                and user is not None and not user.is_bot and user.username):
+                and user is not None and not user.is_bot):
             try:
-                await db.remember_user(user.id, user.username, chat.id)
+                await db.remember_user_object(user, chat.id)
             except Exception:
                 logger.warning('Не удалось запомнить участника %s в чате %s', user.id, chat.id,
                                exc_info=True)

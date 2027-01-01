@@ -395,6 +395,53 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_v8_database_migrates_known_user_profile_columns(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v8.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('''CREATE TABLE known_users (
+                chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+                updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))''')
+            conn.execute(
+                'INSERT INTO known_users (chat_id,user_id,username,updated_at) VALUES (?,?,?,?)',
+                (A, USER, 'old_name', '2027-01-01T00:00:00+03:00'),
+            )
+            conn.execute('PRAGMA user_version = 8')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                await db.remember_user_object(SimpleNamespace(
+                    id=USER, username='new_name', first_name='Анна', last_name='Иванова',
+                    language_code='ru', is_premium=True, is_bot=False,
+                ), A)
+                row = await db.get_known_user(USER, A)
+                self.assertEqual(
+                    (row['username'], row['first_name'], row['last_name'],
+                     row['language_code'], row['is_premium'], row['is_bot']),
+                    ('new_name', 'Анна', 'Иванова', 'ru', 1, 0),
+                )
+            finally:
+                await db.close()
+
+    async def test_remember_user_object_keeps_profile_and_allows_no_username(self):
+        await self.db.remember_user_object(SimpleNamespace(
+            id=USER, username='anna', first_name='Анна', last_name='Иванова',
+            language_code='ru', is_premium=True, is_bot=False,
+        ), A)
+        await self.db.remember_user(USER, None, A)
+        row = await self.db.get_known_user(USER, A)
+        self.assertEqual((row['username'], row['first_name'], row['last_name']), ('anna', 'Анна', 'Иванова'))
+        self.assertEqual(await self.db.find_user_by_username(A, '@anna'), USER)
+        await self.db.remember_user_object(SimpleNamespace(
+            id=55, username=None, first_name='Борис', last_name=None,
+            language_code='en', is_premium=False, is_bot=False,
+        ), A)
+        row = await self.db.get_known_user(55, A)
+        self.assertEqual((row['username'], row['first_name'], row['language_code']), ('', 'Борис', 'en'))
+
     async def test_remember_chat_updates_metadata(self):
         await self.db.remember_chat(A, 'Старое имя', 'supergroup', None)
         await self.db.remember_chat(A, 'Новое имя', 'supergroup', 'new_name')

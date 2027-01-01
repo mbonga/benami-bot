@@ -105,6 +105,7 @@ async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db,
         logger.warning("Не удалось проверить участника %s в чате %s", target_id, chat_id, exc_info=True)
         await message.answer("Я не смог проверить участника. Уточни его ID и мои права в группе.", parse_mode=None)
         return None
+    await db.remember_user_object(member.user, chat_id)
     if member.status in {"left", "kicked"} or (member.status == "restricted" and not member.is_member):
         await message.answer("Сейчас этого гостя нет в группе. Я ничего не изменил.", parse_mode=None)
         return None
@@ -150,6 +151,7 @@ async def _issue_warning(message: types.Message, bot: Bot, db, user: types.User,
                          admin_user: types.User | None = None):
     """Добавить предупреждение и опубликовать его. На стражу не действует."""
     chat_id = message.chat.id
+    await db.remember_user_object(user, chat_id)
     if await is_guard(bot, db, chat_id, user.id):
         return None
     settings = await db.get_guard_settings(chat_id)
