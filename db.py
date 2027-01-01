@@ -1,6 +1,7 @@
 """SQLite для Бен-Ами. Списки, права, правила, попытки и журналы — по чатам."""
 
 import asyncio
+import calendar
 import logging
 import sqlite3
 import time
@@ -18,7 +19,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
@@ -46,6 +47,16 @@ _REPOST_SOURCES_TABLE = '''CREATE TABLE repost_sources (
     chat_id INTEGER NOT NULL, source_id INTEGER NOT NULL, source_type TEXT NOT NULL,
     title TEXT, username TEXT, list_type TEXT NOT NULL CHECK (list_type IN ('white', 'black')),
     added_by INTEGER, added_at TEXT NOT NULL, PRIMARY KEY (chat_id, source_id))'''
+_GUARD_SETTINGS_TABLE = '''CREATE TABLE guard_settings (
+    chat_id INTEGER PRIMARY KEY, block_add_users INTEGER NOT NULL DEFAULT 0,
+    block_add_bots INTEGER NOT NULL DEFAULT 0, warn_limit INTEGER NOT NULL DEFAULT 4,
+    warn_ttl_months INTEGER NOT NULL DEFAULT 1, profanity_warn INTEGER NOT NULL DEFAULT 1,
+    forbidden_pattern TEXT, updated_at TEXT NOT NULL)'''
+_WARNINGS_TABLE = '''CREATE TABLE warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    username TEXT, reason TEXT, kind TEXT NOT NULL, admin_id INTEGER,
+    created_at TEXT NOT NULL, expires_at TEXT NOT NULL)'''
+_WARNINGS_INDEX = 'CREATE INDEX warnings_user ON warnings(chat_id, user_id, expires_at)'
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -89,12 +100,23 @@ _SCHEMA = (
     _ALLOWED_LINK_DOMAINS_TABLE,
     _REPOST_SETTINGS_TABLE,
     _REPOST_SOURCES_TABLE,
+    _GUARD_SETTINGS_TABLE,
+    _WARNINGS_TABLE,
+    _WARNINGS_INDEX,
 )
 
 
 def _now() -> str:
     """Один формат и часовой пояс для сортировки и показа всех событий."""
     return datetime.now(MSK).isoformat(timespec='microseconds')
+
+
+def _add_months(moment: datetime, months: int) -> datetime:
+    total = moment.month - 1 + months
+    year = moment.year + total // 12
+    month = total % 12 + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
 
 
 class Database:
@@ -149,6 +171,14 @@ class Database:
                     conn.execute('PRAGMA user_version = 6')
                     version = 6
                     logger.info('База данных обновлена до версии 6')
+                if app == _APPLICATION_ID and version == 6:
+                    # v6 → v7: предупреждения и настройки стражи по чатам.
+                    conn.execute(_GUARD_SETTINGS_TABLE)
+                    conn.execute(_WARNINGS_TABLE)
+                    conn.execute(_WARNINGS_INDEX)
+                    conn.execute('PRAGMA user_version = 7')
+                    version = 7
+                    logger.info('База данных обновлена до версии 7')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -250,6 +280,18 @@ class Database:
 
     async def remove_from_whitelist(self, user_id: int, chat_id: int):
         self._query(chat_id, 'DELETE FROM whitelist WHERE chat_id = ? AND user_id = ?', user_id)
+
+    async def get_whitelist_entry(self, user_id: int, chat_id: int) -> Optional[dict]:
+        row = self._query(chat_id, 'SELECT * FROM whitelist WHERE chat_id = ? AND user_id = ?',
+                          user_id).fetchone()
+        return dict(row) if row else None
+
+    async def remove_l1_from_whitelist(self, user_id: int, chat_id: int) -> bool:
+        result = self._query(
+            chat_id, 'DELETE FROM whitelist WHERE chat_id = ? AND user_id = ? AND level = 1',
+            user_id,
+        )
+        return result.rowcount > 0
 
     async def is_whitelisted(self, user_id: int, chat_id: int) -> Optional[int]:
         row = self._query(chat_id, 'SELECT level FROM whitelist WHERE chat_id = ? AND user_id = ?', user_id).fetchone()
@@ -364,6 +406,11 @@ class Database:
     async def get_join_logs(self, chat_id: int, limit: int = 50) -> list:
         return self._query(chat_id, 'SELECT * FROM join_logs WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
 
+    async def get_join_logs_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
+        return self._query(chat_id, '''SELECT * FROM join_logs
+            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+                           since, limit).fetchall()
+
     async def log_moderation(self, user_id: int, username: Optional[str], action: str,
                              reason: Optional[str] = None, admin_id: Optional[int] = None,
                              message_id: Optional[int] = None, *, chat_id: int):
@@ -373,6 +420,11 @@ class Database:
     async def get_moderation_logs(self, chat_id: int, limit: int = 50) -> list:
         return self._query(chat_id, 'SELECT * FROM moderation_logs WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
 
+    async def get_moderation_logs_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
+        return self._query(chat_id, '''SELECT * FROM moderation_logs
+            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+                           since, limit).fetchall()
+
     async def log_mute(self, user_id: int, username: Optional[str], muted_until: Optional[str],
                        reason: Optional[str] = None, admin_id: Optional[int] = None, *, chat_id: int):
         self._query(chat_id, '''INSERT INTO mute_log (chat_id, user_id, username, muted_until, reason, admin_id, created_at)
@@ -380,6 +432,11 @@ class Database:
 
     async def get_mute_log(self, chat_id: int, limit: int = 50) -> list:
         return self._query(chat_id, 'SELECT * FROM mute_log WHERE chat_id = ? ORDER BY created_at DESC, id DESC LIMIT ?', limit).fetchall()
+
+    async def get_mute_log_since(self, chat_id: int, since: str, limit: int = 5000) -> list:
+        return self._query(chat_id, '''SELECT * FROM mute_log
+            WHERE chat_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?''',
+                           since, limit).fetchall()
 
     # ========================================================
     # ЗАКРЫТИЕ ГРУППЫ, РАСПИСАНИЕ И ПАМЯТЬ МУЗЫКИ
@@ -496,5 +553,81 @@ class Database:
         row = self._query(chat_id, '''SELECT * FROM repost_sources
             WHERE chat_id = ? AND username = ? COLLATE NOCASE LIMIT 1''', name).fetchone()
         return dict(row) if row else None
+
+    # ========================================================
+    # НАСТРОЙКИ СТРАЖИ И ПРЕДУПРЕЖДЕНИЯ
+    # ========================================================
+
+    async def get_guard_settings(self, chat_id: int) -> dict:
+        row = self._query(chat_id, 'SELECT * FROM guard_settings WHERE chat_id = ?').fetchone()
+        if not row:
+            return {
+                'block_add_users': False, 'block_add_bots': False,
+                'warn_limit': 4, 'warn_ttl_months': 1,
+                'profanity_warn': True, 'forbidden_pattern': None,
+            }
+        return {
+            'block_add_users': bool(row['block_add_users']),
+            'block_add_bots': bool(row['block_add_bots']),
+            'warn_limit': row['warn_limit'],
+            'warn_ttl_months': row['warn_ttl_months'],
+            'profanity_warn': bool(row['profanity_warn']),
+            'forbidden_pattern': row['forbidden_pattern'],
+        }
+
+    async def update_guard_settings(self, chat_id: int, **changes):
+        allowed = {'block_add_users', 'block_add_bots', 'warn_limit',
+                   'warn_ttl_months', 'profanity_warn', 'forbidden_pattern'}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ValueError(f'Неизвестные настройки: {sorted(unknown)}')
+        settings = await self.get_guard_settings(chat_id)
+        settings.update(changes)
+        boolean_fields = {'block_add_users', 'block_add_bots', 'profanity_warn'}
+        values = [
+            (1 if settings[key] else 0) if key in boolean_fields else settings[key]
+            for key in ('block_add_users', 'block_add_bots', 'warn_limit',
+                        'warn_ttl_months', 'profanity_warn', 'forbidden_pattern')
+        ]
+        self._query(chat_id, '''INSERT INTO guard_settings
+            (chat_id, block_add_users, block_add_bots, warn_limit, warn_ttl_months,
+             profanity_warn, forbidden_pattern, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+            block_add_users = excluded.block_add_users,
+            block_add_bots = excluded.block_add_bots,
+            warn_limit = excluded.warn_limit,
+            warn_ttl_months = excluded.warn_ttl_months,
+            profanity_warn = excluded.profanity_warn,
+            forbidden_pattern = excluded.forbidden_pattern,
+            updated_at = excluded.updated_at''', *values, _now())
+
+    async def add_warning(self, user_id: int, username: Optional[str], reason: Optional[str],
+                          kind: str, admin_id: Optional[int] = None, ttl_months: int = 1,
+                          *, chat_id: int) -> int:
+        now = datetime.now(MSK)
+        expires = _add_months(now, ttl_months)
+        cursor = self._query(chat_id, '''INSERT INTO warnings
+            (chat_id, user_id, username, reason, kind, admin_id, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                             user_id, username, reason, kind, admin_id,
+                             now.isoformat(timespec='microseconds'),
+                             expires.isoformat(timespec='microseconds'))
+        return cursor.lastrowid
+
+    async def count_active_warnings(self, user_id: int, chat_id: int) -> int:
+        row = self._query(chat_id, '''SELECT COUNT(*) AS count FROM warnings
+            WHERE chat_id = ? AND user_id = ? AND expires_at > ?''',
+                          user_id, _now()).fetchone()
+        return row['count']
+
+    async def remove_oldest_active_warning(self, user_id: int, chat_id: int) -> bool:
+        row = self._query(chat_id, '''SELECT id FROM warnings
+            WHERE chat_id = ? AND user_id = ? AND expires_at > ?
+            ORDER BY created_at ASC, id ASC LIMIT 1''', user_id, _now()).fetchone()
+        if not row:
+            return False
+        self._query(chat_id, 'DELETE FROM warnings WHERE chat_id = ? AND id = ?', row['id'])
+        return True
 
     get_mute_logs = get_mute_log

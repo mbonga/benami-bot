@@ -122,6 +122,69 @@ async def _log(message: types.Message, db, user: types.User, action: str, reason
     )
 
 
+async def _kick_user(bot: Bot, chat: types.Chat, user_id: int) -> bool:
+    try:
+        if chat.type == "supergroup":
+            # Исключение без постоянной блокировки.
+            await bot.unban_chat_member(chat.id, user_id, only_if_banned=False)
+        else:
+            await bot.ban_chat_member(chat.id, user_id)
+        return True
+    except TelegramAPIError:
+        logger.warning("Не удалось исключить участника %s из чата %s", user_id, chat.id, exc_info=True)
+        return False
+
+
+def _matches_forbidden(text: str, pattern: str | None) -> bool:
+    if not text or not pattern:
+        return False
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        logger.warning("Некорректное регулярное выражение запрещённых слов", exc_info=True)
+        return False
+
+
+async def _issue_warning(message: types.Message, bot: Bot, db, user: types.User,
+                         reason: str, *, kind: str,
+                         admin_user: types.User | None = None):
+    """Добавить предупреждение и опубликовать его. На стражу не действует."""
+    chat_id = message.chat.id
+    if await is_guard(bot, db, chat_id, user.id):
+        return None
+    settings = await db.get_guard_settings(chat_id)
+    limit = max(1, int(settings["warn_limit"]))
+    await db.add_warning(
+        user.id, user.username, reason or None, kind,
+        admin_id=admin_user.id if admin_user else None,
+        ttl_months=int(settings["warn_ttl_months"]), chat_id=chat_id,
+    )
+    count = await db.count_active_warnings(user.id, chat_id)
+    final = count >= limit
+    shown_reason = reason if len(reason) <= 700 else reason[:699] + "…"
+    if admin_user is not None:
+        text = (f"⚠️ {_name(user)}, страж {_name(admin_user)} считает, что это нарушение правил: "
+                f"{escape(shown_reason, quote=False)}.")
+    else:
+        text = (f"⚠️ {_name(user)}, стража зафиксировала нарушение правил: "
+                f"{escape(shown_reason, quote=False)}.")
+    text += f" Действующих предупреждений: {count} из {limit}."
+    if final:
+        text += " Это финальное предупреждение — двери для тебя закрываются."
+    try:
+        await message.answer(text, parse_mode="HTML")
+    except TelegramAPIError:
+        logger.warning("Не удалось опубликовать предупреждение %s в чате %s",
+                       user.id, chat_id, exc_info=True)
+    await _log(message, db, user, "WARN", reason, automatic=admin_user is None)
+    if final:
+        await db.remove_l1_from_whitelist(user.id, chat_id)
+        if await _kick_user(bot, message.chat, user.id):
+            await _log(message, db, user, "KICK", f"Финальное предупреждение ({count}/{limit})",
+                       automatic=True)
+    return count, limit, final
+
+
 @router.message(Command("warn"))
 async def cmd_warn(message: types.Message, command: CommandObject, bot: Bot, db, config):
     target = await _prepare(message, command, bot, db, config)
@@ -130,18 +193,38 @@ async def cmd_warn(message: types.Message, command: CommandObject, bot: Bot, db,
     user, reason = target
     if not reason:
         return await message.answer("Мне нужна причина. В ответе гостю напиши /warn причина, а без ответа — /warn ID причина.", parse_mode=None)
-    text = _with_reason(
-        f"⚠️ {_name(user)}, это предупреждение. У моих ворот так не поступают.",
-        reason, html=True,
-    )
-    await message.answer(text, parse_mode="HTML")
-    await _log(message, db, user, "WARN", reason)
+    result = await _issue_warning(message, bot, db, user, reason, kind="admin",
+                                  admin_user=message.from_user)
+    if result is None:
+        return await message.answer("На стражу предупреждения не действуют.", parse_mode=None)
+    count, limit, _ = result
     try:
-        notice = f"⚠️ Говорит Бен-Ами. Я оставил тебе предупреждение в группе «{message.chat.title}»."
+        notice = (f"⚠️ Говорит Бен-Ами. Я оставил тебе предупреждение в группе "
+                  f"«{message.chat.title}». Действующих предупреждений: {count} из {limit}.")
         await bot.send_message(user.id, _with_reason(notice, reason), parse_mode=None)
     except TelegramAPIError:
         # Участник не обязан открывать личку с ботом; предупреждение в группе уже доставлено.
         logger.info("Не доставлено личное предупреждение участнику %s", user.id)
+
+
+@router.message(Command("unwarn"))
+async def cmd_unwarn(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    target = await _prepare(message, command, bot, db, config)
+    if not target:
+        return
+    user, _ = target
+    chat_id = message.chat.id
+    if not await db.remove_oldest_active_warning(user.id, chat_id):
+        return await message.answer(
+            f"У {_name(user)} нет действующих предупреждений.", parse_mode="HTML")
+    count = await db.count_active_warnings(user.id, chat_id)
+    limit = int((await db.get_guard_settings(chat_id))["warn_limit"])
+    await _log(message, db, user, "UNWARN", None)
+    await message.answer(
+        f"🛡️ С {_name(user)} снято одно старое предупреждение. "
+        f"Действующих предупреждений: {count} из {limit}.",
+        parse_mode="HTML",
+    )
 
 
 def _mute_args(args: str) -> tuple[timedelta | None, str]:
@@ -311,6 +394,7 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
     text = message.text or message.caption or ""
     entities = message.entities or message.caption_entities or []
     settings = config.get("moderation", {})
+    guard_settings = await db.get_guard_settings(message.chat.id)
     spam = settings.get("spam", {})
     per_minute = settings.get("frequency", {}).get("max_per_minute", 0)
     key = (message.chat.id, message.from_user.id)
@@ -321,6 +405,9 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
         frequent = _frequency.exceeded(key, now, 60, per_minute)
     else:
         burst = frequent = False
+    profanity = _has_profanity(text, settings.get("profanity", {}))
+    forbidden = _matches_forbidden(text, guard_settings.get("forbidden_pattern"))
+    warning_kind = None
     repost_reason = await repost_block_reason(db, message.chat.id, message)
     if repost_reason:
         action, reason, notice = (
@@ -337,8 +424,15 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
             "я убрал твою ссылку. Здесь ссылки нельзя. "
             "Если очень хочется — принеси скриншот.",
         )
-    elif _has_profanity(text, settings.get("profanity", {})):
-        action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
+    elif profanity or forbidden:
+        if profanity and guard_settings.get("profanity_warn"):
+            action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
+            warning_kind = "profanity"
+        elif forbidden:
+            action, reason, notice = "FORBIDDEN_WORD", "Запрещённые слова", "я убрал твоё сообщение: здесь такие слова запрещены."
+            warning_kind = "forbidden"
+        else:
+            action, reason, notice = "PROFANITY", "Недопустимая лексика", "я убрал твоё сообщение. Скажи это без брани."
     elif frequent:
         action, reason, notice = "FREQUENCY", f"Превышен лимит {per_minute}/мин", "я убрал твоё сообщение. Подожди минуту, прежде чем снова взять слово."
     else:
@@ -349,6 +443,13 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
         logger.warning("Не удалось удалить сообщение %s в чате %s", message.message_id, message.chat.id, exc_info=True)
         return
     await _log(message, db, message.from_user, action, reason, automatic=True)
+    if warning_kind:
+        warned = await _issue_warning(
+            message, bot, db, message.from_user, reason, kind=warning_kind,
+            admin_user=None,
+        )
+        if warned is not None:
+            return
     # Эфемерное уведомление видит только нарушитель и бот; тему форума сохраняем.
     thread_id = message.message_thread_id if message.is_topic_message else None
     try:
@@ -360,6 +461,44 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
     except TelegramAPIError:
         logger.warning("Не удалось уведомить участника %s в чате %s",
                        message.from_user.id, message.chat.id, exc_info=True)
+
+
+@router.message(F.chat.type.in_(GROUP_TYPES), F.new_chat_members)
+async def added_members_restriction(message: types.Message, bot: Bot, db, config):
+    """Запрет добавлять новых пользователей и/или ботов не-администраторами."""
+    if (not _managed(message, config) or message.sender_chat
+            or not message.from_user or message.from_user.is_bot):
+        return
+    adder = message.from_user
+    added = [member for member in (message.new_chat_members or []) if member.id != bot.id]
+    if not added or adder.id in {member.id for member in added}:
+        return
+    settings = await db.get_guard_settings(message.chat.id)
+    if not settings["block_add_users"] and not settings["block_add_bots"]:
+        return
+    if await is_guard(bot, db, message.chat.id, adder.id):
+        return
+    to_ban = []
+    parts = []
+    users = [member for member in added if not member.is_bot]
+    bots = [member for member in added if member.is_bot]
+    if settings["block_add_users"] and users:
+        to_ban.extend(users)
+        parts.append("новых пользователей")
+    if settings["block_add_bots"] and bots:
+        to_ban.extend(bots)
+        parts.append("ботов")
+    if not to_ban:
+        return
+    for member in to_ban:
+        try:
+            await bot.ban_chat_member(message.chat.id, member.id)
+        except TelegramAPIError:
+            logger.warning("Не удалось забанить добавленного %s в чате %s",
+                           member.id, message.chat.id, exc_info=True)
+    reason = "добавление " + " и ".join(parts) + " запрещено"
+    await _log(message, db, adder, "INVITE_BLOCK", reason, automatic=True)
+    await _issue_warning(message, bot, db, adder, reason, kind="invite", admin_user=None)
 
 
 @router.message(F.chat.type.in_(GROUP_TYPES),

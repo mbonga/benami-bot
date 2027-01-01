@@ -355,3 +355,77 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['source_id'] for row in await self.db.get_repost_sources(A, 'white')], [-100999])
         self.assertTrue(await self.db.remove_repost_source(A, -100999))
         self.assertFalse(await self.db.remove_repost_source(A, -100999))
+
+    async def test_v6_database_migrates_guard_settings_and_warnings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v6.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 6')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                settings = await db.get_guard_settings(A)
+                self.assertEqual((settings['warn_limit'], settings['warn_ttl_months']), (4, 1))
+                self.assertFalse(settings['block_add_users'])
+                self.assertTrue(settings['profanity_warn'])
+                self.assertIsNone(settings['forbidden_pattern'])
+                await db.add_warning(USER, 'guest', 'причина', 'admin', chat_id=A)
+                self.assertEqual(await db.count_active_warnings(USER, A), 1)
+            finally:
+                await db.close()
+
+    async def test_guard_settings_are_per_chat_and_update_partially(self):
+        await self.db.update_guard_settings(
+            A, block_add_users=True, warn_limit=3, warn_ttl_months=2,
+            profanity_warn=False, forbidden_pattern='запрет',
+        )
+        settings_a = await self.db.get_guard_settings(A)
+        settings_b = await self.db.get_guard_settings(B)
+        self.assertEqual(settings_a, {
+            'block_add_users': True, 'block_add_bots': False,
+            'warn_limit': 3, 'warn_ttl_months': 2,
+            'profanity_warn': False, 'forbidden_pattern': 'запрет',
+        })
+        self.assertEqual(settings_b['warn_limit'], 4)
+        self.assertFalse(settings_b['block_add_users'])
+        await self.db.update_guard_settings(A, block_add_users=False)
+        settings_a = await self.db.get_guard_settings(A)
+        self.assertFalse(settings_a['block_add_users'])
+        self.assertEqual(settings_a['warn_limit'], 3)
+        self.assertEqual(settings_a['forbidden_pattern'], 'запрет')
+
+    async def test_warnings_remove_oldest_and_ignore_expired(self):
+        await self.db.add_warning(USER, 'guest', 'старое', 'admin', admin_id=9, chat_id=A)
+        await self.db.add_warning(USER, 'guest', 'новое', 'admin', admin_id=9, chat_id=A)
+        self.assertEqual(await self.db.count_active_warnings(USER, A), 2)
+        with self.db._chat_conn(A) as conn:
+            rows = conn.execute(
+                "SELECT id, reason FROM warnings WHERE chat_id = ? AND user_id = ? ORDER BY id",
+                (A, USER),
+            ).fetchall()
+        oldest_id = rows[0]['id']
+        self.assertTrue(await self.db.remove_oldest_active_warning(USER, A))
+        with self.db._chat_conn(A) as conn:
+            rows = conn.execute(
+                "SELECT id, reason FROM warnings WHERE chat_id = ? AND user_id = ?",
+                (A, USER),
+            ).fetchall()
+        self.assertEqual([row['reason'] for row in rows], ['новое'])
+        self.assertNotEqual(rows[0]['id'], oldest_id)
+        expired = (datetime.now(MSK) - timedelta(days=1)).isoformat(timespec='microseconds')
+        with self.db._chat_conn(A) as conn:
+            conn.execute('UPDATE warnings SET expires_at = ? WHERE chat_id = ? AND user_id = ?',
+                         (expired, A, USER))
+        self.assertEqual(await self.db.count_active_warnings(USER, A), 0)
+        self.assertFalse(await self.db.remove_oldest_active_warning(USER, A))
+
+    async def test_remove_l1_does_not_remove_l2(self):
+        await self.db.add_to_whitelist(USER, level=2, chat_id=A)
+        self.assertFalse(await self.db.remove_l1_from_whitelist(USER, A))
+        self.assertEqual(await self.db.is_whitelisted(USER, A), 2)
+        await self.db.add_to_whitelist(USER, level=1, chat_id=B)
+        self.assertTrue(await self.db.remove_l1_from_whitelist(USER, B))
+        self.assertIsNone(await self.db.get_whitelist_entry(USER, B))

@@ -402,6 +402,8 @@ class CheckMessage(Filter):
         if (message.chat.type not in GROUP_TYPES or not message.from_user
                 or message.from_user.is_bot):
             return False
+        if message.new_chat_members:
+            return False
         if message.text and message.text.startswith("/"):
             return False
         check = active_checks.get((message.chat.id, message.from_user.id))

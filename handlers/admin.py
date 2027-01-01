@@ -1,9 +1,12 @@
 """Команды стражи в управляемых группах. Владелец меняет только свой чат."""
 
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import escape
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, F, Router, types
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -12,6 +15,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemo
 
 from .access import is_guard
 from .cleanup import delete_later
+from .ephemeral import send_ephemeral
 from .group_schedule import load_schedule_settings, lock_group, unlock_group
 from .link_domains import normalize_domain
 from .reposts import format_source, resolve_repost_source
@@ -23,7 +27,10 @@ logger = logging.getLogger(__name__)
 SAVE = "Сохранить правила"
 CANCEL = "Отмена"
 MODES = {"reject", "reject_and_ban"}
-MAX_LOGS = 50
+MAX_LOG_DAYS = 30
+DEFAULT_LOG_DAYS = 7
+LOG_CHAR_LIMIT = 4095
+MSK = ZoneInfo("Europe/Moscow")
 
 L2_ADMIN_RIGHTS = {"can_delete_messages": True, "can_restrict_members": True}
 DEMOTE_RIGHTS = {
@@ -44,6 +51,33 @@ editing_users: dict[tuple[int, int], str | None] = {}
 async def _say(message: types.Message, text: str):
     # Причины, имена и правила — обычный текст, даже при глобальном HTML-режиме.
     return await message.answer(text, parse_mode=None)
+
+
+async def _say_ephemeral(message: types.Message, bot: Bot, text: str, *, parse_mode=None):
+    thread_id = message.message_thread_id if message.is_topic_message else None
+    return await send_ephemeral(
+        bot, message.chat.id, message.from_user.id, text,
+        parse_mode=parse_mode, message_thread_id=thread_id,
+    )
+
+
+def _display_name(user) -> str:
+    parts = (getattr(user, "first_name", None), getattr(user, "last_name", None))
+    display = " ".join(part.strip() for part in parts if part and part.strip())
+    return display or getattr(user, "username", None) or f"ID {user.id}"
+
+
+def _html_name(user) -> str:
+    return f'<a href="tg://user?id={user.id}">{escape(_display_name(user), quote=False)}</a>'
+
+
+def _on_off(value: str) -> bool | None:
+    value = (value or "").strip().lower()
+    if value in {"on", "вкл", "включить", "да", "1"}:
+        return True
+    if value in {"off", "выкл", "выключить", "нет", "0"}:
+        return False
+    return None
 
 
 @router.message.middleware()
@@ -123,6 +157,69 @@ async def _target(message: types.Message, command: CommandObject, bot: Bot, db, 
         await _say(message, f"В ответе на сообщение достаточно /{command.command}. Без ответа напиши {usage}.")
         return None
     return user, words
+
+
+async def _resolve_whois_user(message: types.Message, command: CommandObject,
+                              bot: Bot, db) -> types.User | None:
+    parsed = await _target(message, command, bot, db)
+    if not parsed:
+        return None
+    target, _ = parsed
+    replied = message.reply_to_message
+    if replied is not None and replied.from_user and replied.from_user.id == target.id:
+        return replied.from_user
+    try:
+        chat = await bot.get_chat(target.id)
+    except TelegramAPIError:
+        chat = None
+    username = target.username or getattr(chat, "username", None)
+    first_name = getattr(chat, "first_name", None) or username or f"ID {target.id}"
+    return types.User(
+        id=target.id, is_bot=target.is_bot, first_name=first_name,
+        last_name=getattr(chat, "last_name", None), username=username,
+    )
+
+
+async def _send_user_card(message: types.Message, bot: Bot, db, user: types.User):
+    chat_id = message.chat.id
+    entry = await db.get_whitelist_entry(user.id, chat_id)
+    warnings = await db.count_active_warnings(user.id, chat_id)
+    limit = int((await db.get_guard_settings(chat_id))["warn_limit"])
+    username = getattr(user, "username", None)
+    name_line = f"Имя: {_html_name(user)}"
+    if username:
+        name_line += f" (@{escape(username, quote=False)})"
+    lines = [
+        "🛡️ Доклад стражи Бен-Ами:",
+        name_line,
+        f"ID: {user.id}",
+    ]
+    if entry:
+        lines.append(f"Белый список: L{entry['level']} с {_log_date(entry['added_at'])}")
+    else:
+        lines.append("Белый список: не состоит")
+    lines.append(f"Действующих предупреждений: {warnings} из {limit}")
+    await _say_ephemeral(message, bot, "\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("whoami"))
+async def cmd_whoami(message: types.Message, bot: Bot, db, config):
+    if (message.chat.type not in ("group", "supergroup")
+            or message.chat.id not in config.get("chats", [])):
+        return await _say(message, "Напиши /whoami в группе, которую я охраняю.")
+    if message.sender_chat or not message.from_user:
+        return await _say(message, "За подписью чата я не вижу, кто спрашивает.")
+    await _send_user_card(message, bot, db, message.from_user)
+
+
+@router.message(Command("whois"))
+async def cmd_whois(message: types.Message, command: CommandObject, bot: Bot, db, config):
+    if not await _allowed(message, bot, db, config):
+        return
+    user = await _resolve_whois_user(message, command, bot, db)
+    if user is None:
+        return
+    await _send_user_card(message, bot, db, user)
 
 
 @router.message(Command("refresh"))
@@ -401,12 +498,18 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
     allowed = await db.get_reposts_allowed(chat_id)
     white = await db.get_repost_sources(chat_id, "white")
     black = await db.get_repost_sources(chat_id, "black")
+    guard = await db.get_guard_settings(chat_id)
     if not sub:
         return await _say(
             message,
-            f"⚙️ Настройки репостов этой группы\n\n"
+            f"⚙️ Настройки этой группы\n\n"
             f"Репосты: {'✅ разрешены' if allowed else '⛔ запрещены'}\n"
-            f"Белый список: {len(white)}\nЧёрный список: {len(black)}\n\n"
+            f"Белый список репостов: {len(white)}\nЧёрный список репостов: {len(black)}\n"
+            f"Добавление пользователей: {'⛔ запрещено' if guard['block_add_users'] else '✅ разрешено'}\n"
+            f"Добавление ботов: {'⛔ запрещено' if guard['block_add_bots'] else '✅ разрешено'}\n"
+            f"Предупреждения: лимит {guard['warn_limit']}, срок {guard['warn_ttl_months']} мес.\n"
+            f"Предупреждать за мат: {'✅ да' if guard['profanity_warn'] else '⛔ нет'}\n"
+            f"Запрещённые слова (regex): {guard['forbidden_pattern'] or 'не заданы'}\n\n"
             "Команды владельца:\n"
             "/settings reposts on|off — разрешить/запретить репосты\n"
             "/settings allow @user|@channel|ID — добавить в белый список\n"
@@ -415,6 +518,16 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
             "/settings unblock @user|@channel|ID — убрать из чёрного списка\n"
             "/settings white — белый список\n"
             "/settings black — чёрный список\n\n"
+            "/settings addusers on|off — разрешить/запретить добавлять пользователей "
+            "(on — можно, off — запрещено; стража не ограничена)\n"
+            "/settings addbots on|off — разрешить/запретить добавлять ботов "
+            "(on — можно, off — запрещено; стража не ограничена)\n"
+            "/settings warnlimit N — лимит действующих предупреждений (сейчас "
+            f"{guard['warn_limit']})\n"
+            "/settings warnexpire N — срок действия предупреждения в месяцах (сейчас "
+            f"{guard['warn_ttl_months']})\n"
+            "/settings profanity on|off — выдавать предупреждение за мат\n"
+            "/settings stopwords <regex>|off — запрещённые слова регулярным выражением\n\n"
             "Вместо @username или ID можно ответить командой на пересланное сообщение источника. "
             "Белый список разрешает источник даже при запрете репостов, чёрный — запрещает даже при разрешении."
         )
@@ -426,6 +539,63 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
             await db.set_reposts_allowed(chat_id, False)
             return await _say(message, "⛔ Репосты в этой группе запрещены (белый список продолжает действовать).")
         return await _say(message, "Использование: /settings reposts on|off")
+    if sub in {"addusers", "addbots"}:
+        value = _on_off(rest)
+        if value is None:
+            return await _say(message, f"Использование: /settings {sub} on|off")
+        key = "block_add_users" if sub == "addusers" else "block_add_bots"
+        await db.update_guard_settings(chat_id, **{key: not value})
+        what = "пользователей" if sub == "addusers" else "ботов"
+        if value:
+            return await _say(message, f"✅ Добавлять {what} в этот чат снова разрешено.")
+        return await _say(
+            message,
+            f"⛔ Добавлять {what} в этот чат запрещено. На стражу запрет не действует; "
+            "нарушителя ждёт предупреждение, а добавленного — бан.",
+        )
+    if sub == "warnlimit":
+        try:
+            limit = int(rest)
+        except ValueError:
+            limit = 0
+        if not 1 <= limit <= 20:
+            return await _say(message, "Использование: /settings warnlimit N, где N от 1 до 20.")
+        await db.update_guard_settings(chat_id, warn_limit=limit)
+        return await _say(message, f"✅ Лимит предупреждений: {limit}. На этом числе предупреждение становится финальным.")
+    if sub == "warnexpire":
+        try:
+            months = int(rest)
+        except ValueError:
+            months = 0
+        if not 1 <= months <= 24:
+            return await _say(message, "Использование: /settings warnexpire N, где N — месяцев от 1 до 24.")
+        await db.update_guard_settings(chat_id, warn_ttl_months=months)
+        return await _say(message, f"✅ Предупреждения действуют {months} мес. с момента выдачи.")
+    if sub == "profanity":
+        value = _on_off(rest)
+        if value is None:
+            return await _say(message, "Использование: /settings profanity on|off")
+        await db.update_guard_settings(chat_id, profanity_warn=value)
+        return await _say(message, "✅ За матерщину теперь ставится предупреждение." if value
+                          else "✅ За матерщину предупреждения больше не ставится (сообщение всё равно удаляется).")
+    if sub == "stopwords":
+        if not rest:
+            return await _say(message, "Использование: /settings stopwords <regex> или /settings stopwords off")
+        if rest.lower() in {"off", "выкл", "нет", "0", "очистить"}:
+            await db.update_guard_settings(chat_id, forbidden_pattern=None)
+            return await _say(message, "✅ Список запрещённых слов очищен.")
+        if len(rest) > 1000:
+            return await _say(message, "Слишком длинное выражение: максимум 1000 символов.")
+        try:
+            re.compile(rest, re.IGNORECASE)
+        except re.error as error:
+            return await _say(message, f"Некорректное регулярное выражение: {error}")
+        await db.update_guard_settings(chat_id, forbidden_pattern=rest)
+        return await _say(
+            message,
+            "✅ Запрещённые слова заданы. Совпадение проверяется без учёта регистра; "
+            "за нарушение будет предупреждение.",
+        )
     if sub in {"white", "black"}:
         rows = white if sub == "white" else black
         title = "Белый список репостов" if sub == "white" else "Чёрный список репостов"
@@ -474,8 +644,44 @@ ACTIONS = {
     "APPROVED": "вход разрешён", "REJECTED": "заявка отклонена", "PENDING": "заявка на проверке",
     "REJECTED_AND_BANNED": "заявка отклонена с удалением", "LINK_BLOCK": "ссылка скрыта",
     "PROFANITY": "брань", "SPAM": "повтор сообщений", "FREQUENCY": "слишком частые сообщения",
-    "REPOST_BLOCK": "репост удалён",
+    "REPOST_BLOCK": "репост удалён", "FORBIDDEN_WORD": "запрещённые слова",
+    "UNWARN": "снятие предупреждения", "INVITE_BLOCK": "запрет добавления",
 }
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit_log_lines(heading: str, lines: list[str]) -> str:
+    """Набрать максимум целых строк в пределах 4095 символов Telegram."""
+    text = heading
+    omitted = False
+    for line in lines:
+        candidate = text + "\n" + line
+        if _utf16_len(candidate) <= LOG_CHAR_LIMIT:
+            text = candidate
+        else:
+            omitted = True
+    if omitted:
+        note = "\n… Часть записей не поместилась."
+        if _utf16_len(text + note) <= LOG_CHAR_LIMIT:
+            text += note
+    return text
+
+
+def _log_time(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y %H:%M")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _log_date(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y")
+    except (TypeError, ValueError):
+        return str(value)
 
 
 @router.message(Command("logs"))
@@ -484,30 +690,47 @@ async def cmd_logs(message: types.Message, command: CommandObject, bot: Bot, db,
         return
     args = (command.args or "").split()
     section = args[0].lower() if args else "all"
-    size = args[1] if len(args) >= 2 else str(MAX_LOGS)
-    if (len(args) > 2 or section not in {"all", *LOG_SECTIONS} or not size.isascii() or
-            not size.isdecimal() or len(size) > 2 or not 1 <= int(size) <= MAX_LOGS):
-        return await _say(message, f"Напиши /logs [all|join|moderation|mute] [1–{MAX_LOGS}]. Например, /logs join 5.")
-    limit = int(size)
+    days_text = args[1] if len(args) >= 2 else str(DEFAULT_LOG_DAYS)
+    if (len(args) > 2 or section not in {"all", *LOG_SECTIONS}
+            or not days_text.isascii() or not days_text.isdecimal()
+            or not 1 <= int(days_text) <= MAX_LOG_DAYS):
+        return await _say_ephemeral(
+            message, bot,
+            f"Напиши /logs [all|join|moderation|mute] [дней]. "
+            f"Дней — от 1 до {MAX_LOG_DAYS}, по умолчанию {DEFAULT_LOG_DAYS}. "
+            "Например: /logs join 7.",
+        )
+    days = int(days_text)
     chat_id = message.chat.id
     sections = LOG_SECTIONS if section == "all" else [section]
-    lines = []
+    since = (datetime.now(MSK) - timedelta(days=days)).isoformat(timespec="microseconds")
+    entries = []
     for key in sections:
         if key == "join":
-            rows = await db.get_join_logs(chat_id, limit)
+            rows = await db.get_join_logs_since(chat_id, since)
         elif key == "moderation":
-            rows = await db.get_moderation_logs(chat_id, limit)
+            rows = await db.get_moderation_logs_since(chat_id, since)
         else:
-            rows = await db.get_mute_log(chat_id, limit)
-        lines.append(LOG_SECTIONS[key] + ":")
-        if not rows:
-            lines.append("Пока нет записей.")
+            rows = await db.get_mute_log_since(chat_id, since)
         for row in rows:
-            action = row["action"] if key != "mute" else "MUTE"
-            label = ACTIONS.get(action.upper(), action)
-            reason = f" — {row['reason']}" if row['reason'] else ""
-            lines.append(f"• {row['created_at']} · {_Target(row['user_id'], row['username']).label}: {label}{reason}")
-    await _send_lines(message, "Вот мой журнал по этой группе.", lines)
+            entries.append((row["created_at"], row["id"], key, row))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if not entries:
+        return await _say_ephemeral(message, bot, f"Журнал этой группы за последние {days} дн. пуст.")
+    lines = []
+    for _, _, key, row in entries:
+        action = "MUTE" if key == "mute" else row["action"]
+        label = ACTIONS.get(str(action).upper(), action)
+        reason = " ".join(str(row["reason"] or "").splitlines()).strip()
+        reason_text = f" — {reason}" if reason else ""
+        lines.append(
+            f"• {_log_time(row['created_at'])} · "
+            f"{_Target(row['user_id'], row['username']).label}: {label}{reason_text}"
+        )
+    await _say_ephemeral(
+        message, bot,
+        _fit_log_lines(f"Журнал этой группы за последние {days} дн.:", lines),
+    )
 
 
 HELP_TEXT = (
@@ -517,6 +740,7 @@ HELP_TEXT = (
     "/removeblacklist ID — убрать из чёрного списка\n"
     "/whitelist — показать белый список\n\n"
     "/warn ID причина — предупредить участника\n"
+    "/unwarn ID — снять одно самое старое предупреждение\n"
     "/mute ID [срок] [причина] — ограничить переписку. Например, 15m, 1h или 1d; без срока — бессрочно.\n"
     "/kick ID [причина] — удалить без постоянной блокировки\n"
     "/ban ID [причина] — заблокировать\n"
@@ -524,7 +748,9 @@ HELP_TEXT = (
     "/unlock — открыть группу обратно\n"
     "В ответе на сообщение участника не указывай ID. Можно указать @имя — я поищу его среди известных участников и администраторов этой группы или запрошу в Telegram.\n\n"
     "/rules — прочесть правила группы\n"
-    "/logs [all|join|moderation|mute] [1–50] — открыть журнал (до 50 записей на раздел)\n"
+    "/whoami — показать свою карточку в этой группе\n"
+    "/whois ID — показать карточку участника (только стража)\n"
+    "/logs [all|join|moderation|mute] [дней] — эфемерный журнал за период (по умолчанию 7 дней, до 30; не длиннее 4095 символов)\n"
     "/help — получить эту памятку в личку\n\n"
     "Если ты владелец группы:\n"
     "/promote2 ID — сделать администратором группы (удалять сообщения и ограничивать участников) и открыть команды стражи\n"
@@ -532,7 +758,7 @@ HELP_TEXT = (
     "/allowlink example.com — разрешить ссылки на домен и все его поддомены\n"
     "/unallowlink example.com — убрать домен из белого списка ссылок\n"
     "/linkdomains — показать разрешённые домены\n"
-    "/settings — настройки репостов и списки источников (владелец)\n"
+    "/settings — настройки репостов, приглашений и предупреждений (владелец)\n"
     "/editrules — изменить правила этой группы"
 )
 

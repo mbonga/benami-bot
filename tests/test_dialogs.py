@@ -6,6 +6,7 @@ import json
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
 
-from db import Database
+from db import Database, MSK
 from handlers import register_handlers
 from handlers.cleanup import cancel_rule_cleanups
 from handlers.requests import _cas_verdict
@@ -79,6 +80,10 @@ class LocalSession(BaseSession):
             return user(BOT)
         if name == 'getChat':
             if isinstance(method.chat_id, int):
+                if method.chat_id > 0:
+                    member = user(method.chat_id)
+                    return SimpleNamespace(id=member.id, type='private', first_name=member.first_name,
+                                           last_name=member.last_name, username=member.username)
                 return SimpleNamespace(id=method.chat_id, type='supergroup', title='Группа',
                                        permissions=self.permissions)
             if method.chat_id in self.usernames:
@@ -402,6 +407,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                              from_user=user(uid), text='Пересланное сообщение',
                              forward_origin=origin)
 
+    def added_members_message(self, cid, adder_id, members):
+        return types.Message(message_id=next(self.seq), date=NOW, chat=chat(cid),
+                             from_user=user(adder_id), new_chat_members=members)
+
     async def test_reposts_are_allowed_by_default_and_owner_can_toggle_them(self):
         default_repost = self.forwarded_message()
         await self.feed(message=default_repost)
@@ -508,8 +517,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         state_b = await self.say('/settings', B, OWNER)
         self.assertIn('запрещены', state_a)
         self.assertIn('разрешены', state_b)
-        self.assertIn('Чёрный список: 1', state_a)
-        self.assertIn('Чёрный список: 0', state_b)
+        self.assertIn('Чёрный список репостов: 1', state_a)
+        self.assertIn('Чёрный список репостов: 0', state_b)
 
     async def test_owner_can_whitelist_whole_domain_for_links(self):
         self.config['moderation'] = {'links': {'allow': False}}
@@ -770,6 +779,201 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         deleted = [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')]
         self.assertNotIn((A, no_reply.message_id), deleted)
         self.assertEqual(await self.db.is_whitelisted(GUEST, A), 1)
+
+    async def test_settings_manage_invites_and_warning_options(self):
+        defaults = await self.say('/settings', A, OWNER)
+        self.assertIn('Добавление пользователей: ✅ разрешено', defaults)
+        self.assertIn('Добавление ботов: ✅ разрешено', defaults)
+        self.assertIn('Предупреждения: лимит 4, срок 1 мес.', defaults)
+        denied = await self.say('/settings addusers on', A, GUEST)
+        self.assertIn('владельц', denied.lower())
+        self.assertIn('разрешено', await self.say('/settings addusers on', A, OWNER))
+        self.assertFalse((await self.db.get_guard_settings(A))['block_add_users'])
+        self.assertIn('запрещено', await self.say('/settings addusers off', A, OWNER))
+        self.assertIn('запрещено', await self.say('/settings addbots off', A, OWNER))
+        await self.say('/settings warnlimit 2', A, OWNER)
+        await self.say('/settings warnexpire 3', A, OWNER)
+        await self.say('/settings profanity off', A, OWNER)
+        reply = await self.say(r'/settings stopwords запрет\w*', A, OWNER)
+        self.assertIn('заданы', reply)
+        settings = await self.db.get_guard_settings(A)
+        self.assertTrue(settings['block_add_users'])
+        self.assertTrue(settings['block_add_bots'])
+        self.assertEqual(settings['warn_limit'], 2)
+        self.assertEqual(settings['warn_ttl_months'], 3)
+        self.assertFalse(settings['profanity_warn'])
+        self.assertEqual(settings['forbidden_pattern'], r'запрет\w*')
+        bad = await self.say('/settings stopwords (', A, OWNER)
+        self.assertIn('Некорректное', bad)
+        self.assertIn('очищен', await self.say('/settings stopwords off', A, OWNER))
+        self.assertIsNone((await self.db.get_guard_settings(A))['forbidden_pattern'])
+
+    async def test_invite_restrictions_ban_added_and_warn_adder(self):
+        await self.db.update_guard_settings(A, block_add_users=True, block_add_bots=True)
+        # Администратору запрет не указ.
+        new_human = types.User(id=66661, first_name='Новый', is_bot=False)
+        await self.feed(message=self.added_members_message(A, OWNER, [new_human]))
+        self.assertEqual(self.api.methods('banChatMember'), [])
+        self.assertEqual(await self.db.count_active_warnings(OWNER, A), 0)
+        # Собственный вход по ссылке не считается добавлением.
+        await self.feed(message=self.added_members_message(A, GUEST, [user(GUEST)]))
+        self.assertEqual(self.api.methods('banChatMember'), [])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 0)
+
+        human = types.User(id=66662, first_name='Новый', is_bot=False)
+        await self.feed(message=self.added_members_message(A, GUEST, [human]))
+        bans = self.api.methods('banChatMember')
+        self.assertEqual([(m.chat_id, m.user_id) for m in bans], [(A, human.id)])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+        warning = next(m for m in self.api.sent
+                       if 'добавление новых пользователей запрещено' in (m.text or ''))
+        self.assertIsNone(warning.ephemeral_message_id)
+        self.assertIn('Действующих предупреждений: 1 из 4', warning.text)
+
+        bot_user = types.User(id=66663, first_name='Бот', is_bot=True)
+        await self.feed(message=self.added_members_message(A, GUEST, [bot_user]))
+        bans = [(m.chat_id, m.user_id) for m in self.api.methods('banChatMember')]
+        self.assertIn((A, bot_user.id), bans)
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 2)
+
+    async def test_warnings_are_public_and_unwarn_removes_oldest(self):
+        await self.db.add_to_whitelist(TARGET, level=1, chat_id=A)
+        reply = self.message('Сообщение', A, TARGET)
+        first = await self.say('/warn первое', A, OWNER, reply)
+        self.assertIn('считает', first)
+        self.assertIn('Алексей', first)
+        self.assertIn('Действующих предупреждений: 1 из 4', first)
+        self.assertIn('первое', first)
+        warning_msg = next(m for m in self.api.sent
+                           if 'Действующих предупреждений: 1 из 4' in (m.text or ''))
+        self.assertIsNone(warning_msg.ephemeral_message_id)
+        second = await self.say('/warn второе', A, OWNER, reply)
+        self.assertIn('2 из 4', second)
+        unwarn = await self.say('/unwarn', A, OWNER, reply)
+        self.assertIn('снято одно старое', unwarn)
+        self.assertIn('1 из 4', unwarn)
+        with self.db._chat_conn(A) as conn:
+            rows = conn.execute(
+                'SELECT reason FROM warnings WHERE chat_id = ? AND user_id = ? ORDER BY id',
+                (A, TARGET),
+            ).fetchall()
+        self.assertEqual([row['reason'] for row in rows], ['второе'])
+
+    async def test_final_warning_kicks_and_removes_l1(self):
+        await self.db.add_to_whitelist(TARGET, level=1, chat_id=A)
+        await self.db.update_guard_settings(A, warn_limit=2)
+        reply = self.message('Сообщение', A, TARGET)
+        await self.say('/warn первое', A, OWNER, reply)
+        self.assertEqual(await self.db.is_whitelisted(TARGET, A), 1)
+        text = await self.say('/warn второе', A, OWNER, reply)
+        self.assertIn('финальное', text)
+        self.assertIsNone(await self.db.is_whitelisted(TARGET, A))
+        kicks = self.api.methods('unbanChatMember')
+        self.assertTrue(any(m.chat_id == A and m.user_id == TARGET and m.only_if_banned is False
+                            for m in kicks))
+        logs = await self.db.get_moderation_logs(A)
+        self.assertIn('KICK', [row['action'] for row in logs])
+
+    async def test_profanity_creates_warning_and_can_be_disabled(self):
+        self.config['moderation'] = {'profanity': {'enabled': True, 'pattern': 'бранное'}}
+        msg = self.message('бранное слово', A, GUEST)
+        await self.feed(message=msg)
+        self.assertIn((A, msg.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+        warning = next(m for m in self.api.sent if 'Недопустимая лексика' in (m.text or ''))
+        self.assertIsNone(warning.ephemeral_message_id)
+        self.assertIn('Действующих предупреждений: 1 из 4', warning.text)
+        admin_msg = self.message('бранное слово', A, OWNER)
+        await self.feed(message=admin_msg)
+        self.assertEqual(await self.db.count_active_warnings(OWNER, A), 0)
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+        await self.say('/settings profanity off', A, OWNER)
+        msg2 = self.message('бранное слово', A, GUEST)
+        await self.feed(message=msg2)
+        self.assertIn((A, msg2.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+        notice = next(m for m in self.api.sent if 'Скажи это без брани' in (m.text or ''))
+        self.assertIsNotNone(notice.ephemeral_message_id)
+
+    async def test_forbidden_regex_creates_warning(self):
+        await self.say(r'/settings stopwords запрет\w*', A, OWNER)
+        msg = self.message('тут запретка', A, GUEST)
+        await self.feed(message=msg)
+        self.assertIn((A, msg.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+        warning = next(m for m in self.api.sent
+                       if 'стража зафиксировала' in (m.text or '')
+                       and 'Запрещённые слова' in (m.text or ''))
+        self.assertIsNone(warning.ephemeral_message_id)
+        self.assertIn('Действующих предупреждений: 1 из 4', warning.text)
+        await self.say('/settings stopwords off', A, OWNER)
+        clean = self.message('тут запретка', A, GUEST)
+        await self.feed(message=clean)
+        self.assertNotIn((A, clean.message_id), [(m.chat_id, m.message_id) for m in self.api.methods('deleteMessage')])
+        self.assertEqual(await self.db.count_active_warnings(GUEST, A), 1)
+
+    async def test_logs_are_ephemeral_and_keep_whole_lines_within_4095(self):
+        for index in range(80):
+            await self.db.log_moderation(
+                GUEST, 'user22222', 'WARN', f'причина-{index:03d}-' + 'я' * 120,
+                admin_id=OWNER, chat_id=A,
+            )
+        text = await self.say('/logs moderation 7', A, OWNER)
+        msg = next(m for m in self.api.sent if m.text == text)
+        self.assertEqual(msg.receiver_user.id, OWNER)
+        self.assertIsNotNone(msg.ephemeral_message_id)
+        self.assertLessEqual(len(msg.text.encode('utf-16-le')) // 2, 4095)
+        bullet_lines = [line for line in msg.text.splitlines() if line.startswith('• ')]
+        self.assertGreater(len(bullet_lines), 0)
+        self.assertLess(len(bullet_lines), 80)
+        for line in bullet_lines:
+            self.assertRegex(line, r'^• .* — причина-\d{3}-я+$')
+
+    async def test_logs_respect_days_filter(self):
+        await self.db.log_moderation(GUEST, 'user22222', 'WARN', 'старая запись', chat_id=A)
+        old = (datetime.now(MSK) - timedelta(days=5)).isoformat(timespec='microseconds')
+        with self.db._chat_conn(A) as conn:
+            conn.execute(
+                "UPDATE moderation_logs SET created_at = ? WHERE chat_id = ? AND reason = 'старая запись'",
+                (old, A),
+            )
+        await self.db.log_moderation(GUEST, 'user22222', 'WARN', 'свежая запись', chat_id=A)
+        text = await self.say('/logs moderation 1', A, OWNER)
+        self.assertIn('свежая запись', text)
+        self.assertNotIn('старая запись', text)
+        text = await self.say('/logs moderation 7', A, OWNER)
+        self.assertIn('старая запись', text)
+
+    async def test_whoami_and_whois_are_ephemeral_cards(self):
+        await self.db.add_to_whitelist(GUEST, 'user22222', level=1, chat_id=A)
+        await self.db.add_warning(GUEST, 'user22222', 'причина', 'admin', chat_id=A)
+        whoami = await self.say('/whoami', A, GUEST)
+        self.assertIn('Доклад стражи', whoami)
+        self.assertIn('<a href="tg://user?id=22222">Анна</a>', whoami)
+        self.assertIn('@user22222', whoami)
+        self.assertIn('ID: 22222', whoami)
+        self.assertRegex(whoami, r'L1 с \d{2}\.\d{2}\.\d{4}')
+        self.assertIn('Действующих предупреждений: 1 из 4', whoami)
+        own_msg = next(m for m in reversed(self.api.sent)
+                       if m.chat.id == A and 'Доклад стражи' in (m.text or ''))
+        self.assertEqual(own_msg.receiver_user.id, GUEST)
+        self.assertIsNotNone(own_msg.ephemeral_message_id)
+
+        reply = self.message('Сообщение', A, GUEST)
+        whois = await self.say('/whois', A, OWNER, reply)
+        self.assertIn('Доклад стражи', whois)
+        self.assertIn('<a href="tg://user?id=22222">Анна</a>', whois)
+        self.assertIn('ID: 22222', whois)
+        self.assertIn('L1 с ', whois)
+        self.assertIn('Действующих предупреждений: 1 из 4', whois)
+        whois_msg = next(m for m in reversed(self.api.sent)
+                         if m.chat.id == A and 'Доклад стражи' in (m.text or ''))
+        self.assertEqual(whois_msg.receiver_user.id, OWNER)
+        self.assertIsNotNone(whois_msg.ephemeral_message_id)
+        numeric = await self.say('/whois 22222', A, OWNER)
+        self.assertIn('Анна', numeric)
+        denied = await self.say('/whois 22222', A, GUEST)
+        self.assertIn('страж', denied.lower())
 
     async def test_blacklisted_join_request_is_declined_not_approved(self):
         await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)
