@@ -24,13 +24,16 @@ from handlers.requests import _cas_verdict
 
 A, B = -1000000000111, -1000000000222
 OWNER, GUEST, TARGET, DM, BOT = 11111, 22222, 33333, 44444, 55555
+BOT_OWNER = 99999
 RULE_A, RULE_B = 'В саду берегите ирисы.', 'В библиотеке берегите атласы.'
 NOW = 1760000000
-NAMES = {OWNER: 'Алексей', GUEST: 'Анна', TARGET: 'Пётр', DM: 'Мария', BOT: 'Бен-Ами'}
+NAMES = {OWNER: 'Алексей', GUEST: 'Анна', TARGET: 'Пётр', DM: 'Мария', BOT: 'Бен-Ами',
+         BOT_OWNER: 'Артём'}
 
 
 def user(uid):
-    return types.User(id=uid, first_name=NAMES.get(uid, f'Участник {uid}'), username=f'user{uid}',
+    username = 'mortieraxd' if uid == BOT_OWNER else f'user{uid}'
+    return types.User(id=uid, first_name=NAMES.get(uid, f'Участник {uid}'), username=username,
                       is_bot=uid == BOT)
 
 
@@ -84,7 +87,8 @@ class LocalSession(BaseSession):
                     member = user(method.chat_id)
                     return SimpleNamespace(id=member.id, type='private', first_name=member.first_name,
                                            last_name=member.last_name, username=member.username)
-                return SimpleNamespace(id=method.chat_id, type='supergroup', title='Группа',
+                return SimpleNamespace(id=method.chat_id, type='supergroup',
+                                       title=f'Группа {method.chat_id}',
                                        permissions=self.permissions)
             if method.chat_id in self.usernames:
                 return self.usernames[method.chat_id]
@@ -410,6 +414,17 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     def added_members_message(self, cid, adder_id, members):
         return types.Message(message_id=next(self.seq), date=NOW, chat=chat(cid),
                              from_user=user(adder_id), new_chat_members=members)
+
+    def set_bot_admin(self, chat_id, **overrides):
+        rights = {
+            'can_delete_messages': True, 'can_restrict_members': True,
+            'can_invite_users': True, 'can_pin_messages': True,
+            'can_promote_members': True,
+        }
+        rights.update(overrides)
+        self.api.staff[(chat_id, BOT)] = SimpleNamespace(
+            status='administrator', user=user(BOT), **rights,
+        )
 
     async def test_reposts_are_allowed_by_default_and_owner_can_toggle_them(self):
         default_repost = self.forwarded_message()
@@ -974,6 +989,66 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Анна', numeric)
         denied = await self.say('/whois 22222', A, GUEST)
         self.assertIn('страж', denied.lower())
+
+    async def test_chats_lists_working_and_problem_chats_for_owner_only(self):
+        c = -1000000000999
+        await self.db.remember_chat(c, 'Новый чат', 'supergroup')
+        self.set_bot_admin(A)
+        self.set_bot_admin(B, can_promote_members=False)
+        text = await self.say('/chats', DM, BOT_OWNER)
+        self.assertIn('Работают:', text)
+        self.assertIn(f'Группа {A} — ID {A}', text)
+        self.assertIn('не хватает прав: назначать администраторов', text)
+        self.assertIn(f'Группа {c} — ID {c} — не добавлен в разрешённые; бот не администратор', text)
+        self.assertIn('/allowchat ID', text)
+        denied = await self.say('/chats', A, GUEST)
+        self.assertIn('mortieraxd', denied)
+
+    async def test_chats_in_group_sends_list_to_owner_private(self):
+        self.set_bot_admin(A)
+        await self.say('/chats', A, BOT_OWNER)
+        private = [m for m in self.api.sent
+                   if m.chat.id == BOT_OWNER and 'Доклад Бен-Ами о чатах' in (m.text or '')]
+        self.assertEqual(len(private), 1)
+        self.assertIn(f'Группа {A} — ID {A}', private[0].text)
+        public = [m for m in self.api.sent if m.chat.id == A]
+        self.assertTrue(any('Список чатов отправил тебе в личку' in (m.text or '') for m in public))
+
+    async def test_allowchat_only_owner_can_add_known_chat(self):
+        c = -1000000000999
+        d = -1000000000888
+        await self.db.remember_chat(c, 'Новый чат', 'supergroup')
+        await self.db.remember_chat(d, 'Второй чат', 'supergroup')
+        self.set_bot_admin(c)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.config['_config_path'] = str(Path(tmp) / 'config.yaml')
+            denied = await self.say(f'/allowchat {c}', DM, GUEST)
+            self.assertIn('mortieraxd', denied)
+            self.assertNotIn(c, self.config['chats'])
+            unknown = await self.say('/allowchat -1007777777', DM, BOT_OWNER)
+            self.assertIn('нет в /chats', unknown)
+            added = await self.say(f'/allowchat {c}', DM, BOT_OWNER)
+            self.assertIn('добавлен в разрешённые', added)
+            self.assertIn(c, self.config['chats'])
+            stored = json.loads((Path(tmp) / 'discovered_chats.json').read_text(encoding='utf-8'))
+            self.assertIn(c, stored)
+            again = await self.say(f'/allowchat {c}', DM, BOT_OWNER)
+            self.assertIn('уже в разрешённых', again)
+            in_group = await self.say('/allowchat', d, BOT_OWNER)
+            self.assertIn('добавлен в разрешённые', in_group)
+            self.assertIn(d, self.config['chats'])
+
+    async def test_my_chat_member_records_new_group_as_known(self):
+        c = -1000000000777
+        event = types.ChatMemberUpdated(
+            chat=types.Chat(id=c, type='supergroup', title='Новая группа'),
+            from_user=user(BOT_OWNER), date=NOW,
+            old_chat_member=types.ChatMemberLeft(user=user(BOT)),
+            new_chat_member=types.ChatMemberMember(user=user(BOT)),
+        )
+        await self.feed(my_chat_member=event)
+        rows = await self.db.get_known_chats()
+        self.assertIn((c, 'Новая группа'), [(row['chat_id'], row['title']) for row in rows])
 
     async def test_blacklisted_join_request_is_declined_not_approved(self):
         await self.db.add_to_blacklist(GUEST, username='user22222', mode='reject_and_ban', chat_id=A)

@@ -38,6 +38,15 @@ class ChatDiscoveryMiddleware(BaseMiddleware):
         db = data.get('db')
         known_group = chat is not None and chat.type in GROUP_TYPES
 
+        if known_group and chat.id not in chats and db is not None:
+            try:
+                await db.remember_chat(
+                    chat.id, getattr(chat, "title", None), chat.type,
+                    getattr(chat, "username", None),
+                )
+            except Exception:
+                logger.warning("Не удалось запомнить чат %s", chat.id, exc_info=True)
+
         if known_group and config.get('discover_chats') and chat.id not in chats:
             allowed = isinstance(event, ChatJoinRequest) or _anonymous_admin(event)
             if not allowed and bot is not None and user is not None and not user.is_bot:

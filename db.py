@@ -19,7 +19,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, user_id))'''
@@ -57,6 +57,9 @@ _WARNINGS_TABLE = '''CREATE TABLE warnings (
     username TEXT, reason TEXT, kind TEXT NOT NULL, admin_id INTEGER,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL)'''
 _WARNINGS_INDEX = 'CREATE INDEX warnings_user ON warnings(chat_id, user_id, expires_at)'
+_KNOWN_CHATS_TABLE = '''CREATE TABLE known_chats (
+    chat_id INTEGER PRIMARY KEY, title TEXT, chat_type TEXT, username TEXT,
+    first_seen_at TEXT NOT NULL)'''
 _SCHEMA = (
     '''CREATE TABLE admins (
         chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT,
@@ -103,6 +106,7 @@ _SCHEMA = (
     _GUARD_SETTINGS_TABLE,
     _WARNINGS_TABLE,
     _WARNINGS_INDEX,
+    _KNOWN_CHATS_TABLE,
 )
 
 
@@ -179,6 +183,12 @@ class Database:
                     conn.execute('PRAGMA user_version = 7')
                     version = 7
                     logger.info('База данных обновлена до версии 7')
+                if app == _APPLICATION_ID and version == 7:
+                    # v7 → v8: чаты, в которых бот был замечен, для /chats.
+                    conn.execute(_KNOWN_CHATS_TABLE)
+                    conn.execute('PRAGMA user_version = 8')
+                    version = 8
+                    logger.info('База данных обновлена до версии 8')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -629,5 +639,24 @@ class Database:
             return False
         self._query(chat_id, 'DELETE FROM warnings WHERE chat_id = ? AND id = ?', row['id'])
         return True
+
+    # ========================================================
+    # ЧАТЫ, В КОТОРЫХ БОТА ВИДЕЛИ
+    # ========================================================
+
+    async def remember_chat(self, chat_id: int, title: Optional[str], chat_type: Optional[str],
+                            username: Optional[str] = None):
+        self._query(chat_id, '''INSERT INTO known_chats
+            (chat_id, title, chat_type, username, first_seen_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+            title = COALESCE(excluded.title, known_chats.title),
+            chat_type = COALESCE(excluded.chat_type, known_chats.chat_type),
+            username = COALESCE(excluded.username, known_chats.username)''',
+                    title, chat_type, username, _now())
+
+    async def get_known_chats(self) -> list:
+        with self._chat_conn(0) as conn:
+            return conn.execute('SELECT * FROM known_chats ORDER BY chat_id').fetchall()
 
     get_mute_logs = get_mute_log

@@ -377,6 +377,34 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_v7_database_migrates_known_chats_table(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v7.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('PRAGMA user_version = 7')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                await db.remember_chat(A, 'Двор', 'supergroup', 'court')
+                rows = await db.get_known_chats()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual((rows[0]['chat_id'], rows[0]['title']), (A, 'Двор'))
+            finally:
+                await db.close()
+
+    async def test_remember_chat_updates_metadata(self):
+        await self.db.remember_chat(A, 'Старое имя', 'supergroup', None)
+        await self.db.remember_chat(A, 'Новое имя', 'supergroup', 'new_name')
+        await self.db.remember_chat(B, None, 'group', None)
+        rows = await self.db.get_known_chats()
+        by_chat = {row['chat_id']: row for row in rows}
+        self.assertEqual(by_chat[A]['title'], 'Новое имя')
+        self.assertEqual(by_chat[A]['username'], 'new_name')
+        self.assertIsNone(by_chat[B]['title'])
+
     async def test_guard_settings_are_per_chat_and_update_partially(self):
         await self.db.update_guard_settings(
             A, block_add_users=True, warn_limit=3, warn_ttl_months=2,
