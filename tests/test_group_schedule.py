@@ -68,6 +68,9 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         (self.special / 'special-other.mp3').write_bytes(b'x')
         self.db = Database(str(root / 'test.sqlite'))
         await self.db.initialize()
+        await self.db.update_guard_settings(
+            A, night_lock_enabled=True, schedule_music_enabled=True,
+        )
         self.addAsyncCleanup(self.db.close)
         self.bot = FakeBot()
 
@@ -109,11 +112,12 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await _send_random_music(self.bot, self.db, A, 'morning', self.morning, 7), 'm.mp3')
 
     def test_latest_boundary_handles_plain_and_overnight_schedule(self):
-        plain = load_schedule_settings({'schedule': {'enabled': True, 'lock_time': '00:00',
+        plain = load_schedule_settings({'schedule': {'lock_time': '00:00',
                                                      'unlock_time': '07:00'}})
+        self.assertNotIn('enabled', plain)
         self.assertEqual(_latest_boundary(datetime(2026, 12, 31, 0, 30, tzinfo=MSK), plain)[1], 'lock')
         self.assertEqual(_latest_boundary(datetime(2026, 12, 31, 7, 30, tzinfo=MSK), plain)[1], 'unlock')
-        overnight = load_schedule_settings({'schedule': {'enabled': True, 'lock_time': '23:00',
+        overnight = load_schedule_settings({'schedule': {'lock_time': '23:00',
                                                         'unlock_time': '07:00'}})
         moment, action = _latest_boundary(datetime(2026, 12, 31, 0, 30, tzinfo=MSK), overnight)
         self.assertEqual((moment.date().isoformat(), action), ('2026-12-30', 'lock'))
@@ -121,7 +125,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_daily_schedule_locks_and_unlocks_once(self):
         config = {
             'chats': [A],
-            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                          'unlock_time': '07:00', 'night_music_dir': str(self.night),
                          'morning_music_dir': str(self.morning),
                          'special_music_dir': str(self.special), 'repeat_days': 7},
@@ -143,10 +147,73 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
                                 now=datetime(2026, 12, 31, 7, 1, tzinfo=MSK))
         self.assertEqual(len(self.bot.audio_calls), 2)
 
+    async def test_schedule_is_off_by_default_for_new_chat(self):
+        c = -100999111
+        config = {
+            'chats': [c],
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 0, 0, 5, tzinfo=MSK))
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertEqual(self.bot.audio_calls, [])
+        self.assertEqual(self.bot.text_messages, [])
+        self.assertIsNone(await self.db.get_chat_lock(c))
+
+    async def test_per_chat_lock_and_music_toggle_independently(self):
+        music_only = -100999222
+        await self.db.update_guard_settings(
+            music_only, night_lock_enabled=False, schedule_music_enabled=True,
+        )
+        config = {
+            'chats': [music_only],
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                         'unlock_time': '07:00', 'night_music_dir': str(self.night),
+                         'morning_music_dir': str(self.morning),
+                         'special_music_dir': str(self.special), 'repeat_days': 7},
+        }
+        settings = load_schedule_settings(config)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertEqual(self.bot.text_messages, [])
+        self.assertEqual(len(self.bot.audio_titles), 1)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual(self.bot.permission_calls, [])
+        self.assertIn('Доброго утра!', self.bot.text_messages[-1][1])
+        self.assertEqual(self.bot.audio_titles[-1], 'm')
+        self.assertIsNone(await self.db.get_chat_lock(music_only))
+
+        lock_only = -100999333
+        await self.db.update_guard_settings(
+            lock_only, night_lock_enabled=True, schedule_music_enabled=False,
+        )
+        config['chats'] = [lock_only]
+        audio_before = len(self.bot.audio_titles)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 0, 0, 5, tzinfo=MSK))
+        self.assertEqual((await self.db.get_chat_lock(lock_only))['locked'], 1)
+        self.assertEqual(len(self.bot.permission_calls), 1)
+        self.assertIn('Спите спокойно', self.bot.text_messages[-1][1])
+        self.assertEqual(len(self.bot.audio_titles), audio_before)
+        await run_schedule_once(self.bot, self.db, config, settings,
+                                now=datetime(2026, 12, 31, 7, 0, 5, tzinfo=MSK))
+        self.assertEqual((await self.db.get_chat_lock(lock_only))['locked'], 0)
+        self.assertEqual(len(self.bot.permission_calls), 2)
+        self.assertIn('Доброго утра!', self.bot.text_messages[-1][1])
+        self.assertEqual(len(self.bot.audio_titles), audio_before)
+
     async def test_new_year_night_not_locked_and_uses_specific_song(self):
         config = {
             'chats': [A],
-            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                          'unlock_time': '07:00', 'night_music_dir': str(self.night),
                          'morning_music_dir': str(self.morning),
                          'special_music_dir': str(self.special), 'repeat_days': 7},
@@ -173,7 +240,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_christmas_and_easter_nights_are_special_without_lock(self):
         config = {
             'chats': [A],
-            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                          'unlock_time': '07:00', 'night_music_dir': str(self.night),
                          'morning_music_dir': str(self.morning),
                          'special_music_dir': str(self.special), 'repeat_days': 7},
@@ -205,7 +272,7 @@ class GroupScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_year_holiday_night_does_not_play_special_tracks(self):
         config = {
             'chats': [A],
-            'schedule': {'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+            'schedule': {'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                          'unlock_time': '07:00', 'night_music_dir': str(self.night),
                          'morning_music_dir': str(self.morning),
                          'special_music_dir': str(self.special), 'repeat_days': 7},

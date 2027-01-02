@@ -19,7 +19,7 @@ DEFAULT_RULES = (
     'Не спамь и не флуди. Прежде чем оставить рекламу или ссылку, спроси стражу.'
 )
 _APPLICATION_ID = 0x42414D49  # BAMI: не принимаем чужую БД с таким же user_version.
-_SCHEMA_VERSION = 9
+_SCHEMA_VERSION = 10
 _KNOWN_USERS_TABLE = '''CREATE TABLE known_users (
     chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
     first_name TEXT, last_name TEXT, language_code TEXT,
@@ -53,7 +53,8 @@ _GUARD_SETTINGS_TABLE = '''CREATE TABLE guard_settings (
     chat_id INTEGER PRIMARY KEY, block_add_users INTEGER NOT NULL DEFAULT 0,
     block_add_bots INTEGER NOT NULL DEFAULT 0, warn_limit INTEGER NOT NULL DEFAULT 4,
     warn_ttl_months INTEGER NOT NULL DEFAULT 1, profanity_warn INTEGER NOT NULL DEFAULT 1,
-    forbidden_pattern TEXT, updated_at TEXT NOT NULL)'''
+    forbidden_pattern TEXT, night_lock_enabled INTEGER NOT NULL DEFAULT 0,
+    schedule_music_enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)'''
 _WARNINGS_TABLE = '''CREATE TABLE warnings (
     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     username TEXT, reason TEXT, kind TEXT NOT NULL, admin_id INTEGER,
@@ -209,6 +210,21 @@ class Database:
                     conn.execute('PRAGMA user_version = 9')
                     version = 9
                     logger.info('База данных обновлена до версии 9')
+                if app == _APPLICATION_ID and version == 9:
+                    # v9 → v10: ночная блокировка и музыка — отдельные настройки чата.
+                    existing = {row[1] for row in conn.execute('PRAGMA table_info(guard_settings)')}
+                    if not existing:
+                        conn.execute(_GUARD_SETTINGS_TABLE)
+                    else:
+                        for column, definition in (
+                            ('night_lock_enabled', 'INTEGER NOT NULL DEFAULT 0'),
+                            ('schedule_music_enabled', 'INTEGER NOT NULL DEFAULT 0'),
+                        ):
+                            if column not in existing:
+                                conn.execute(f'ALTER TABLE guard_settings ADD COLUMN {column} {definition}')
+                    conn.execute('PRAGMA user_version = 10')
+                    version = 10
+                    logger.info('База данных обновлена до версии 10')
                 if (app, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
                     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
                     if exists or version or app:
@@ -666,6 +682,7 @@ class Database:
                 'block_add_users': False, 'block_add_bots': False,
                 'warn_limit': 4, 'warn_ttl_months': 1,
                 'profanity_warn': True, 'forbidden_pattern': None,
+                'night_lock_enabled': False, 'schedule_music_enabled': False,
             }
         return {
             'block_add_users': bool(row['block_add_users']),
@@ -674,26 +691,32 @@ class Database:
             'warn_ttl_months': row['warn_ttl_months'],
             'profanity_warn': bool(row['profanity_warn']),
             'forbidden_pattern': row['forbidden_pattern'],
+            'night_lock_enabled': bool(row['night_lock_enabled']),
+            'schedule_music_enabled': bool(row['schedule_music_enabled']),
         }
 
     async def update_guard_settings(self, chat_id: int, **changes):
         allowed = {'block_add_users', 'block_add_bots', 'warn_limit',
-                   'warn_ttl_months', 'profanity_warn', 'forbidden_pattern'}
+                   'warn_ttl_months', 'profanity_warn', 'forbidden_pattern',
+                   'night_lock_enabled', 'schedule_music_enabled'}
         unknown = set(changes) - allowed
         if unknown:
             raise ValueError(f'Неизвестные настройки: {sorted(unknown)}')
         settings = await self.get_guard_settings(chat_id)
         settings.update(changes)
-        boolean_fields = {'block_add_users', 'block_add_bots', 'profanity_warn'}
+        boolean_fields = {'block_add_users', 'block_add_bots', 'profanity_warn',
+                          'night_lock_enabled', 'schedule_music_enabled'}
         values = [
             (1 if settings[key] else 0) if key in boolean_fields else settings[key]
             for key in ('block_add_users', 'block_add_bots', 'warn_limit',
-                        'warn_ttl_months', 'profanity_warn', 'forbidden_pattern')
+                        'warn_ttl_months', 'profanity_warn', 'forbidden_pattern',
+                        'night_lock_enabled', 'schedule_music_enabled')
         ]
         self._query(chat_id, '''INSERT INTO guard_settings
             (chat_id, block_add_users, block_add_bots, warn_limit, warn_ttl_months,
-             profanity_warn, forbidden_pattern, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             profanity_warn, forbidden_pattern, night_lock_enabled,
+             schedule_music_enabled, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
             block_add_users = excluded.block_add_users,
             block_add_bots = excluded.block_add_bots,
@@ -701,6 +724,8 @@ class Database:
             warn_ttl_months = excluded.warn_ttl_months,
             profanity_warn = excluded.profanity_warn,
             forbidden_pattern = excluded.forbidden_pattern,
+            night_lock_enabled = excluded.night_lock_enabled,
+            schedule_music_enabled = excluded.schedule_music_enabled,
             updated_at = excluded.updated_at''', *values, _now())
 
     async def add_warning(self, user_id: int, username: Optional[str], reason: Optional[str],

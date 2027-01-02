@@ -245,7 +245,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     async def test_lock_and_unlock_commands_change_group_permissions(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.config['schedule'] = {
-                'enabled': True, 'timezone': 'Europe/Moscow', 'lock_time': '00:00',
+                'timezone': 'Europe/Moscow', 'lock_time': '00:00',
                 'unlock_time': '07:00', 'night_music_dir': str(Path(tmp) / 'night'),
                 'morning_music_dir': str(Path(tmp) / 'morning'), 'repeat_days': 7,
             }
@@ -800,9 +800,14 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         defaults = await self.say('/settings', A, OWNER)
         self.assertIn('Добавление пользователей: ✅ разрешено', defaults)
         self.assertIn('Добавление ботов: ✅ разрешено', defaults)
+        self.assertIn('Ночная блокировка: ⛔ выключена', defaults)
+        self.assertIn('Песни: ⛔ выключены', defaults)
         self.assertIn('Предупреждения: лимит 4, срок 1 мес.', defaults)
         denied = await self.say('/settings addusers on', A, GUEST)
         self.assertIn('владельц', denied.lower())
+        self.assertIn('владельц', (await self.say('/settings nightlock on', A, GUEST)).lower())
+        self.assertIn('включена', await self.say('/settings nightlock on', A, OWNER))
+        self.assertIn('включены', await self.say('/settings music on', A, OWNER))
         self.assertIn('разрешено', await self.say('/settings addusers on', A, OWNER))
         self.assertFalse((await self.db.get_guard_settings(A))['block_add_users'])
         self.assertIn('запрещено', await self.say('/settings addusers off', A, OWNER))
@@ -819,6 +824,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings['warn_ttl_months'], 3)
         self.assertFalse(settings['profanity_warn'])
         self.assertEqual(settings['forbidden_pattern'], r'запрет\w*')
+        self.assertTrue(settings['night_lock_enabled'])
+        self.assertTrue(settings['schedule_music_enabled'])
         bad = await self.say('/settings stopwords (', A, OWNER)
         self.assertIn('Некорректное', bad)
         self.assertIn('очищен', await self.say('/settings stopwords off', A, OWNER))

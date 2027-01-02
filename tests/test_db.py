@@ -426,6 +426,45 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_v9_database_migrates_per_chat_schedule_capabilities(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'v9.db'
+            conn = sqlite3.connect(path)
+            conn.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            conn.execute('''CREATE TABLE guard_settings (
+                chat_id INTEGER PRIMARY KEY, block_add_users INTEGER NOT NULL DEFAULT 0,
+                block_add_bots INTEGER NOT NULL DEFAULT 0, warn_limit INTEGER NOT NULL DEFAULT 4,
+                warn_ttl_months INTEGER NOT NULL DEFAULT 1, profanity_warn INTEGER NOT NULL DEFAULT 1,
+                forbidden_pattern TEXT, updated_at TEXT NOT NULL)''')
+            conn.execute(
+                '''INSERT INTO guard_settings
+                (chat_id,block_add_users,block_add_bots,warn_limit,warn_ttl_months,
+                 profanity_warn,forbidden_pattern,updated_at)
+                VALUES (?,?,?,?,?,?,?,?)''',
+                (A, 1, 0, 5, 2, 0, 'x', '2027-01-02T00:00:00+03:00'),
+            )
+            conn.execute('PRAGMA user_version = 9')
+            conn.commit()
+            conn.close()
+            db = Database(str(path))
+            await db.initialize()
+            try:
+                settings = await db.get_guard_settings(A)
+                self.assertTrue(settings['block_add_users'])
+                self.assertEqual((settings['warn_limit'], settings['warn_ttl_months']), (5, 2))
+                self.assertEqual(settings['forbidden_pattern'], 'x')
+                self.assertFalse(settings['night_lock_enabled'])
+                self.assertFalse(settings['schedule_music_enabled'])
+                await db.update_guard_settings(
+                    A, night_lock_enabled=True, schedule_music_enabled=True,
+                )
+                settings = await db.get_guard_settings(A)
+                self.assertTrue(settings['night_lock_enabled'])
+                self.assertTrue(settings['schedule_music_enabled'])
+                self.assertEqual(settings['warn_limit'], 5)
+            finally:
+                await db.close()
+
     async def test_remember_user_object_keeps_profile_and_allows_no_username(self):
         await self.db.remember_user_object(SimpleNamespace(
             id=USER, username='anna', first_name='Анна', last_name='Иванова',
@@ -463,6 +502,7 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
             'block_add_users': True, 'block_add_bots': False,
             'warn_limit': 3, 'warn_ttl_months': 2,
             'profanity_warn': False, 'forbidden_pattern': 'запрет',
+            'night_lock_enabled': False, 'schedule_music_enabled': False,
         })
         self.assertEqual(settings_b['warn_limit'], 4)
         self.assertFalse(settings_b['block_add_users'])
@@ -471,6 +511,13 @@ class ChatStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(settings_a['block_add_users'])
         self.assertEqual(settings_a['warn_limit'], 3)
         self.assertEqual(settings_a['forbidden_pattern'], 'запрет')
+        await self.db.update_guard_settings(
+            A, night_lock_enabled=True, schedule_music_enabled=True,
+        )
+        settings_a = await self.db.get_guard_settings(A)
+        self.assertTrue(settings_a['night_lock_enabled'])
+        self.assertTrue(settings_a['schedule_music_enabled'])
+        self.assertFalse((await self.db.get_guard_settings(B))['night_lock_enabled'])
 
     async def test_warnings_remove_oldest_and_ignore_expired(self):
         await self.db.add_warning(USER, 'guest', 'старое', 'admin', admin_id=9, chat_id=A)

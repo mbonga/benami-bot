@@ -55,8 +55,9 @@ async def main():
             register_handlers(dp)
             await sync_admins(bot, db, chats, force=True)
             worker = asyncio.create_task(sync_admins_loop(bot, db, chats))
-            schedule_task = (asyncio.create_task(schedule_loop(bot, db, config, schedule_settings))
-                             if schedule_settings['enabled'] else None)
+            schedule_task = asyncio.create_task(
+                schedule_loop(bot, db, config, schedule_settings),
+            )
             try:
                 await dp.start_polling(bot, close_bot_session=False)
             finally:

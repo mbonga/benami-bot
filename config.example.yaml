@@ -14,9 +14,9 @@ chats: []
 # Automatically remember a group on the first message from its administrator or on a join request
 discover_chats: true
 
-# Ежедневное закрытие/открытие управляемых групп и музыка при этом
+# Время и папки расписания. Сами возможности включаются по чатам в /settings:
+# nightlock — закрытие/открытие чата, music — песни. По умолчанию обе выключены.
 schedule:
-  enabled: true
   timezone: "Europe/Moscow"
   lock_time: "00:00"          # время закрытия, HH:MM
   unlock_time: "07:00"        # время открытия, HH:MM

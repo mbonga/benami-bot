@@ -56,7 +56,6 @@ def load_schedule_settings(config: dict) -> dict:
     section = config.get("schedule")
     if not isinstance(section, dict):
         section = {}
-    enabled = bool(section.get("enabled", False))
     tz_name = str(section.get("timezone") or DEFAULT_TZ)
     try:
         tz = ZoneInfo(tz_name)
@@ -64,7 +63,7 @@ def load_schedule_settings(config: dict) -> dict:
         raise ValueError(f"Неверный часовой пояс schedule.timezone: {tz_name!r}") from exc
     lock_time = _parse_time(section.get("lock_time", DEFAULT_LOCK_TIME))
     unlock_time = _parse_time(section.get("unlock_time", DEFAULT_UNLOCK_TIME))
-    if enabled and lock_time == unlock_time:
+    if lock_time == unlock_time:
         raise ValueError("schedule.lock_time и schedule.unlock_time не должны совпадать")
     try:
         repeat_days = int(section.get("repeat_days", DEFAULT_REPEAT_DAYS))
@@ -73,7 +72,6 @@ def load_schedule_settings(config: dict) -> dict:
     if repeat_days < 0:
         raise ValueError("schedule.repeat_days должен быть неотрицательным")
     return {
-        "enabled": enabled,
         "timezone": tz,
         "lock_time": lock_time,
         "unlock_time": unlock_time,
@@ -154,7 +152,7 @@ async def _send_text(bot: Bot, chat_id: int, text: str):
 
 
 async def lock_group(bot: Bot, db, chat_id: int, *, night_dir: Path,
-                     repeat_days: int = 7) -> Optional[str]:
+                     repeat_days: int = 7, send_music: bool = True) -> Optional[str]:
     """Закрыть группу для обычных участников; вернуть имя проигранного трека."""
     state = await db.get_chat_lock(chat_id)
     if state and state.get("locked"):
@@ -168,6 +166,8 @@ async def lock_group(bot: Bot, db, chat_id: int, *, night_dir: Path,
     await bot.set_chat_permissions(chat_id, types.ChatPermissions(**locked))
     await db.set_chat_lock(chat_id, True, json.dumps(current, ensure_ascii=False))
     await _send_text(bot, chat_id, NIGHT_MESSAGE)
+    if not send_music:
+        return None
     return await _send_random_music(bot, db, chat_id, "night", night_dir, repeat_days)
 
 
@@ -191,23 +191,30 @@ async def _restore_permissions(bot: Bot, db, chat_id: int) -> bool:
 
 async def unlock_group(bot: Bot, db, chat_id: int, *, morning_dir: Path,
                        repeat_days: int = 7, now: Optional[datetime] = None,
-                       force: bool = False) -> Optional[str]:
+                       force: bool = False, send_music: bool = True,
+                       restore_permissions: bool = True) -> Optional[str]:
     """Открыть группу, восстановив сохранённые права; вернуть имя трека."""
-    restored = await _restore_permissions(bot, db, chat_id)
+    restored = await _restore_permissions(bot, db, chat_id) if restore_permissions else False
     if not restored and not force:
         return None
     day = now.date() if now is not None else datetime.now(ZoneInfo(DEFAULT_TZ)).date()
     await _send_text(bot, chat_id, morning_message(day))
+    if not send_music:
+        return None
     return await _send_random_music(bot, db, chat_id, "morning", morning_dir, repeat_days)
 
 
 async def special_night_group(bot: Bot, db, chat_id: int, *, day: date, special_dir: Path,
-                              repeat_days: int = 7) -> Optional[str]:
+                              repeat_days: int = 7, restore_permissions: bool = True,
+                              send_music: bool = True) -> Optional[str]:
     """Праздничная ночь: не закрывать чат, поздравить и включить музыку из special."""
-    await _restore_permissions(bot, db, chat_id)
+    if restore_permissions:
+        await _restore_permissions(bot, db, chat_id)
     greeting = special_night_message(day)
     if greeting:
         await _send_text(bot, chat_id, greeting)
+    if not send_music:
+        return None
     exclude = special_music_exclude(day)
     filename = special_music_filename(day)
     if filename:
@@ -238,8 +245,6 @@ def _night_date_for_lock(moment: datetime, settings: dict) -> date:
 async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict] = None,
                             now: Optional[datetime] = None):
     settings = settings or load_schedule_settings(config)
-    if not settings["enabled"]:
-        return
     now = now or datetime.now(settings["timezone"])
     latest = _latest_boundary(now, settings)
     if latest is None:
@@ -250,19 +255,34 @@ async def run_schedule_once(bot: Bot, db, config: dict, settings: Optional[dict]
         try:
             if await db.schedule_event_done(chat_id, action, day):
                 continue
+            guard = await db.get_guard_settings(chat_id)
+            lock_enabled = bool(guard.get("night_lock_enabled"))
+            music_enabled = bool(guard.get("schedule_music_enabled"))
+            if not lock_enabled and not music_enabled:
+                await db.mark_schedule_event(chat_id, action, day)
+                continue
             if action == "lock":
                 night_day = _night_date_for_lock(moment, settings)
                 if special_night_message(night_day) is not None:
                     await special_night_group(bot, db, chat_id, day=night_day,
                                               special_dir=settings["special_music_dir"],
-                                              repeat_days=settings["repeat_days"])
-                else:
+                                              repeat_days=settings["repeat_days"],
+                                              restore_permissions=lock_enabled,
+                                              send_music=music_enabled)
+                elif lock_enabled:
                     await lock_group(bot, db, chat_id, night_dir=settings["night_music_dir"],
-                                     repeat_days=settings["repeat_days"])
+                                     repeat_days=settings["repeat_days"],
+                                     send_music=music_enabled)
+                else:
+                    await _send_random_music(
+                        bot, db, chat_id, "night", settings["night_music_dir"],
+                        settings["repeat_days"],
+                    )
             else:
                 await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
                                    repeat_days=settings["repeat_days"], now=now,
-                                   force=special_night_message(moment.date()) is not None)
+                                   force=True, send_music=music_enabled,
+                                   restore_permissions=lock_enabled)
             await db.mark_schedule_event(chat_id, action, day)
         except Exception:
             logger.exception("Не удалось выполнить расписание %s для чата %s", action, chat_id)

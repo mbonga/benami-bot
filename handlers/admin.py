@@ -446,9 +446,11 @@ async def cmd_lock(message: types.Message, bot: Bot, db, config):
     if state and state.get("locked"):
         return await _say(message, "Группа уже закрыта. Открыть — /unlock.")
     settings = load_schedule_settings(config)
+    guard = await db.get_guard_settings(chat_id)
     try:
         await lock_group(bot, db, chat_id, night_dir=settings["night_music_dir"],
-                         repeat_days=settings["repeat_days"])
+                         repeat_days=settings["repeat_days"],
+                         send_music=guard["schedule_music_enabled"])
     except TelegramAPIError:
         logger.warning("Не удалось закрыть группу %s", chat_id, exc_info=True)
         return await _say(message, "Не смог закрыть группу. Проверь, что у меня есть право ограничивать участников.")
@@ -463,9 +465,11 @@ async def cmd_unlock(message: types.Message, bot: Bot, db, config):
     if not state or not state.get("locked"):
         return await _say(message, "Группа уже открыта.")
     settings = load_schedule_settings(config)
+    guard = await db.get_guard_settings(chat_id)
     try:
         await unlock_group(bot, db, chat_id, morning_dir=settings["morning_music_dir"],
-                           repeat_days=settings["repeat_days"], now=datetime.now(settings["timezone"]))
+                           repeat_days=settings["repeat_days"], now=datetime.now(settings["timezone"]),
+                           send_music=guard["schedule_music_enabled"])
     except TelegramAPIError:
         logger.warning("Не удалось открыть группу %s", chat_id, exc_info=True)
         return await _say(message, "Не смог открыть группу. Проверь мои права в группе.")
@@ -534,6 +538,8 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
             f"Белый список репостов: {len(white)}\nЧёрный список репостов: {len(black)}\n"
             f"Добавление пользователей: {'⛔ запрещено' if guard['block_add_users'] else '✅ разрешено'}\n"
             f"Добавление ботов: {'⛔ запрещено' if guard['block_add_bots'] else '✅ разрешено'}\n"
+            f"Ночная блокировка: {'✅ включена' if guard['night_lock_enabled'] else '⛔ выключена'}\n"
+            f"Песни: {'✅ включены' if guard['schedule_music_enabled'] else '⛔ выключены'}\n"
             f"Предупреждения: лимит {guard['warn_limit']}, срок {guard['warn_ttl_months']} мес.\n"
             f"Предупреждать за мат: {'✅ да' if guard['profanity_warn'] else '⛔ нет'}\n"
             f"Запрещённые слова (regex): {guard['forbidden_pattern'] or 'не заданы'}\n\n"
@@ -545,6 +551,8 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
             "/settings unblock @user|@channel|ID — убрать из чёрного списка\n"
             "/settings white — белый список\n"
             "/settings black — чёрный список\n\n"
+            "/settings nightlock on|off — закрывать и открывать чат по расписанию\n"
+            "/settings music on|off — высылать песни (ночью, утром, в праздники и при /lock, /unlock)\n"
             "/settings addusers on|off — разрешить/запретить добавлять пользователей "
             "(on — можно, off — запрещено; стража не ограничена)\n"
             "/settings addbots on|off — разрешить/запретить добавлять ботов "
@@ -566,6 +574,26 @@ async def cmd_settings(message: types.Message, command: CommandObject, bot: Bot,
             await db.set_reposts_allowed(chat_id, False)
             return await _say(message, "⛔ Репосты в этой группе запрещены (белый список продолжает действовать).")
         return await _say(message, "Использование: /settings reposts on|off")
+    if sub in {"nightlock", "night"}:
+        value = _on_off(rest)
+        if value is None:
+            return await _say(message, "Использование: /settings nightlock on|off")
+        await db.update_guard_settings(chat_id, night_lock_enabled=value)
+        return await _say(
+            message,
+            "✅ Ночная блокировка включена: чат будет закрываться и открываться по расписанию."
+            if value else "✅ Ночная блокировка выключена: расписание не меняет права чата.",
+        )
+    if sub in {"music", "songs"}:
+        value = _on_off(rest)
+        if value is None:
+            return await _say(message, "Использование: /settings music on|off")
+        await db.update_guard_settings(chat_id, schedule_music_enabled=value)
+        return await _say(
+            message,
+            "✅ Песни включены (ночью, утром, в праздники и при ручном закрытии/открытии)."
+            if value else "✅ Песни выключены.",
+        )
     if sub in {"addusers", "addbots"}:
         value = _on_off(rest)
         if value is None:
@@ -800,7 +828,7 @@ HELP_TEXT = (
     "/allowlink example.com — разрешить ссылки на домен и все его поддомены\n"
     "/unallowlink example.com — убрать домен из белого списка ссылок\n"
     "/linkdomains — показать разрешённые домены\n"
-    "/settings — настройки репостов, приглашений и предупреждений (владелец)\n"
+    "/settings — настройки репостов, расписания, приглашений и предупреждений (владелец)\n"
     "/editrules — изменить правила этой группы\n\n"
     "Только для @mortieraxd:\n"
     "/chats — список чатов, где я работаю или не могу работать, с причинами\n"

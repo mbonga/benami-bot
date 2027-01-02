@@ -38,7 +38,6 @@ class MusicUploadTests(unittest.IsolatedAsyncioTestCase):
         self.night = Path(self.temp.name) / 'night'
         self.config = {
             'schedule': {
-                'enabled': True,
                 'night_music_dir': str(self.night),
                 'morning_music_dir': str(self.morning),
             }
