@@ -32,8 +32,7 @@ NAMES = {OWNER: 'Алексей', GUEST: 'Анна', TARGET: 'Пётр', DM: 'М
 
 
 def user(uid):
-    username = 'mortieraxd' if uid == BOT_OWNER else f'user{uid}'
-    return types.User(id=uid, first_name=NAMES.get(uid, f'Участник {uid}'), username=username,
+    return types.User(id=uid, first_name=NAMES.get(uid, f'Участник {uid}'), username=f'user{uid}',
                       is_bot=uid == BOT)
 
 
@@ -135,7 +134,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.api = LocalSession()
         self.bot = Bot(f'{BOT}:offline', session=self.api, default=DefaultBotProperties(parse_mode='HTML'))
         self.addAsyncCleanup(self.api.close)
-        self.config = {'chats': [A, B], 'cas': {'enabled': False}}
+        self.config = {'chats': [A, B], 'cas': {'enabled': False}, 'owner_id': BOT_OWNER}
         self.seq = itertools.count(1)
 
     async def asyncTearDown(self):
@@ -974,7 +973,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Доклад стражи', whoami)
         self.assertIn('<a href="tg://user?id=22222">Анна</a>', whoami)
         self.assertIn('@user22222', whoami)
-        self.assertIn('ID: 22222', whoami)
+        self.assertIn('ID: <code>22222</code>', whoami)
         self.assertIn('Статус в чате: в белом списке (L1)', whoami)
         self.assertRegex(whoami, r'L1 с \d{2}\.\d{2}\.\d{4}')
         self.assertIn('Действующих предупреждений: 1 из 4', whoami)
@@ -987,7 +986,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         whois = await self.say('/whois', A, OWNER, reply)
         self.assertIn('Доклад стражи', whois)
         self.assertIn('<a href="tg://user?id=22222">Анна</a>', whois)
-        self.assertIn('ID: 22222', whois)
+        self.assertIn('ID: <code>22222</code>', whois)
         self.assertIn('L1 с ', whois)
         self.assertIn('Действующих предупреждений: 1 из 4', whois)
         whois_msg = next(m for m in reversed(self.api.sent)
@@ -1002,7 +1001,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     async def test_whoami_reports_owner_admin_listed_and_none(self):
         owner_card = await self.say('/whoami', A, OWNER)
         self.assertIn('Статус в чате: владелец', owner_card)
-        self.assertIn('ID: 11111', owner_card)
+        self.assertIn('ID: <code>11111</code>', owner_card)
         await self.db.add_to_whitelist(GUEST, level=1, chat_id=A)
         guest_card = await self.say('/whoami', A, GUEST)
         self.assertIn('Статус в чате: в белом списке (L1)', guest_card)
@@ -1036,7 +1035,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'Группа {c} — ID {c} — не добавлен в разрешённые; бот не администратор', text)
         self.assertIn('/allowchat ID', text)
         denied = await self.say('/chats', A, GUEST)
-        self.assertIn('mortieraxd', denied)
+        self.assertIn('владельц', denied.lower())
 
     async def test_chats_in_group_sends_list_to_owner_private(self):
         self.set_bot_admin(A)
@@ -1057,7 +1056,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.config['_config_path'] = str(Path(tmp) / 'config.yaml')
             denied = await self.say(f'/allowchat {c}', DM, GUEST)
-            self.assertIn('mortieraxd', denied)
+            self.assertIn('владельц', denied.lower())
             self.assertNotIn(c, self.config['chats'])
             unknown = await self.say('/allowchat -1007777777', DM, BOT_OWNER)
             self.assertIn('нет в /chats', unknown)
@@ -1083,6 +1082,16 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         await self.feed(my_chat_member=event)
         rows = await self.db.get_known_chats()
         self.assertIn((c, 'Новая группа'), [(row['chat_id'], row['title']) for row in rows])
+
+    async def test_bot_owner_gets_chat_owner_and_guard_permissions(self):
+        # BOT_OWNER не администратор и не в белом списке этой группы.
+        reply = await self.say('/settings addusers off', A, BOT_OWNER)
+        self.assertIn('запрещено', reply)
+        self.assertTrue((await self.db.get_guard_settings(A))['block_add_users'])
+        target = self.message('Сообщение', A, TARGET)
+        warning = await self.say('/warn нарушение от владельца бота', A, BOT_OWNER, target)
+        self.assertIn('Действующих предупреждений: 1 из 4', warning)
+        self.assertIn('нарушение от владельца бота', warning)
 
     async def test_open_chat_new_member_goes_through_validation_and_gets_l1(self):
         from handlers.requests import close_checks

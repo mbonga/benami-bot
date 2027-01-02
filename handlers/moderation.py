@@ -12,6 +12,8 @@ from aiogram import Bot, F, Router, types
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 
+from config import is_bot_owner
+
 from .access import is_guard
 from .cleanup import delete_later
 from .ephemeral import send_ephemeral
@@ -70,7 +72,8 @@ async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db,
         await message.answer("Отправь команду от своего имени: я должен узнать стражника.", parse_mode=None)
         return None
     chat_id = message.chat.id
-    if not await is_guard(bot, db, chat_id, message.from_user.id):
+    if (not is_bot_owner(message.from_user.id, config)
+            and not await is_guard(bot, db, chat_id, message.from_user.id)):
         await message.answer("Такой приказ я принимаю только от стражи этой группы.", parse_mode=None)
         return None
 
@@ -109,7 +112,8 @@ async def _prepare(message: types.Message, command: CommandObject, bot: Bot, db,
     if member.status in {"left", "kicked"} or (member.status == "restricted" and not member.is_member):
         await message.answer("Сейчас этого гостя нет в группе. Я ничего не изменил.", parse_mode=None)
         return None
-    if member.user.is_bot or member.status in {"creator", "administrator"} or await db.is_local_guard(target_id, chat_id):
+    if (member.user.is_bot or member.status in {"creator", "administrator"}
+            or is_bot_owner(target_id, config) or await db.is_local_guard(target_id, chat_id)):
         await message.answer("Я не применяю эту меру к стражникам и ботам.", parse_mode=None)
         return None
     return member.user, args
@@ -148,11 +152,13 @@ def _matches_forbidden(text: str, pattern: str | None) -> bool:
 
 async def _issue_warning(message: types.Message, bot: Bot, db, user: types.User,
                          reason: str, *, kind: str,
-                         admin_user: types.User | None = None):
+                         admin_user: types.User | None = None,
+                         config: dict | None = None):
     """Добавить предупреждение и опубликовать его. На стражу не действует."""
     chat_id = message.chat.id
     await db.remember_user_object(user, chat_id)
-    if await is_guard(bot, db, chat_id, user.id):
+    if ((config is not None and is_bot_owner(user.id, config))
+            or await is_guard(bot, db, chat_id, user.id)):
         return None
     settings = await db.get_guard_settings(chat_id)
     limit = max(1, int(settings["warn_limit"]))
@@ -196,7 +202,7 @@ async def cmd_warn(message: types.Message, command: CommandObject, bot: Bot, db,
     if not reason:
         return await message.answer("Мне нужна причина. В ответе гостю напиши /warn причина, а без ответа — /warn ID причина.", parse_mode=None)
     result = await _issue_warning(message, bot, db, user, reason, kind="admin",
-                                  admin_user=message.from_user)
+                                  admin_user=message.from_user, config=config)
     if result is None:
         return await message.answer("На стражу предупреждения не действуют.", parse_mode=None)
     count, limit, _ = result
@@ -448,7 +454,7 @@ async def _moderate_message(message: types.Message, bot: Bot, db, config):
     if warning_kind:
         warned = await _issue_warning(
             message, bot, db, message.from_user, reason, kind=warning_kind,
-            admin_user=None,
+            admin_user=None, config=config,
         )
         if warned is not None:
             return
@@ -482,6 +488,7 @@ async def added_members_restriction(message: types.Message, bot: Bot, db, config
     if can_restrict:
         settings = await db.get_guard_settings(message.chat.id)
         if ((settings["block_add_users"] or settings["block_add_bots"])
+                and not is_bot_owner(adder.id, config)
                 and not await is_guard(bot, db, message.chat.id, adder.id)):
             to_ban = []
             parts = []
@@ -508,7 +515,7 @@ async def added_members_restriction(message: types.Message, bot: Bot, db, config
                 reason = "добавление " + " и ".join(parts) + " запрещено"
                 await _log(message, db, adder, "INVITE_BLOCK", reason, automatic=True)
                 await _issue_warning(message, bot, db, adder, reason, kind="invite",
-                                     admin_user=None)
+                                     admin_user=None, config=config)
     remaining = [member for member in added if member.id not in banned_ids]
     if remaining:
         from .requests import handle_open_chat_members

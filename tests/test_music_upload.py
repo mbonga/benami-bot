@@ -1,4 +1,4 @@
-"""Приём музыкальных файлов от @mortieraxd в личке бота."""
+"""Приём музыкальных файлов от владельца бота в личке."""
 
 import tempfile
 import unittest
@@ -19,8 +19,8 @@ class FakeBot:
 
 
 class FakeMessage:
-    def __init__(self, username='MortieraXD', caption=None, audio=None, document=None):
-        self.from_user = SimpleNamespace(id=1, username=username, is_bot=False)
+    def __init__(self, uid=1, username='music_user', caption=None, audio=None, document=None):
+        self.from_user = SimpleNamespace(id=uid, username=username, is_bot=False)
         self.caption = caption
         self.audio = audio
         self.document = document
@@ -37,6 +37,7 @@ class MusicUploadTests(unittest.IsolatedAsyncioTestCase):
         self.morning = Path(self.temp.name) / 'morning'
         self.night = Path(self.temp.name) / 'night'
         self.config = {
+            'owner_id': 1,
             'schedule': {
                 'night_music_dir': str(self.night),
                 'morning_music_dir': str(self.morning),
@@ -79,7 +80,7 @@ class MusicUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('вечер — 1', msg.answers[-1])
 
     async def test_non_owner_is_ignored(self):
-        msg = FakeMessage(username='stranger', caption='утро', audio=SimpleNamespace(
+        msg = FakeMessage(uid=2, username='looks_like_owner', caption='утро', audio=SimpleNamespace(
             file_id='a2', file_name='song.mp3', mime_type='audio/mpeg', file_unique_id='u3'))
         await handle_private_music(msg, self.bot, self.config)
         self.assertFalse((self.morning / 'song.mp3').exists())

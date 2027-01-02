@@ -4,10 +4,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from config import add_discovered_chat, load_config, load_discovered_chats
+from config import add_discovered_chat, is_bot_owner, load_config, load_discovered_chats
 
 
 class DiscoveryConfigTests(unittest.TestCase):
+    def test_bot_owner_is_configured_by_numeric_id(self):
+        self.assertTrue(is_bot_owner(144416695, {'owner_id': 144416695}))
+        self.assertFalse(is_bot_owner(144416695, {'owner_id': '144416695'}))
+        self.assertFalse(is_bot_owner(1, {}))
+
     def test_discovered_chats_merge_with_configured_and_survive_reload(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'config.yaml'

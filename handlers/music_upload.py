@@ -1,4 +1,4 @@
-"""Приём музыкальных файлов лично от владельца @mortieraxd."""
+"""Приём музыкальных файлов лично от владельца бота (owner_id из конфига)."""
 
 import logging
 import os
@@ -6,12 +6,13 @@ from pathlib import Path
 
 from aiogram import Bot, F, Router, types
 
+from config import is_bot_owner
+
 from .group_schedule import AUDIO_SUFFIXES, load_schedule_settings
 
 logger = logging.getLogger(__name__)
 router = Router()
 
-UPLOADER_USERNAME = "mortieraxd"
 MIME_EXTENSIONS = {
     "audio/mpeg": ".mp3",
     "audio/mp3": ".mp3",
@@ -67,7 +68,7 @@ def _count_tracks(directory: Path) -> int:
 @router.message(F.chat.type == "private")
 async def handle_private_music(message: types.Message, bot: Bot, config):
     user = message.from_user
-    if not user or (user.username or "").casefold() != UPLOADER_USERNAME:
+    if not user or not is_bot_owner(user.id, config):
         return
     mark = _caption_mark(message)
     media = message.audio or message.document

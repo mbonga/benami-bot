@@ -7,12 +7,11 @@ from aiogram import Bot, Router, types
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
 
-from config import add_discovered_chat
+from config import add_discovered_chat, is_bot_owner
 
 logger = logging.getLogger(__name__)
 router = Router()
 
-OWNER_USERNAME = "mortieraxd"
 GROUP_TYPES = {"group", "supergroup"}
 CHAT_CHAR_LIMIT = 4095
 REQUIRED_RIGHTS = (
@@ -24,11 +23,11 @@ REQUIRED_RIGHTS = (
 )
 
 
-def _is_owner(message: types.Message) -> bool:
+def _is_owner(message: types.Message, config: dict) -> bool:
     user = message.from_user
     return bool(
         user and not message.sender_chat and not user.is_bot
-        and (user.username or "").casefold() == OWNER_USERNAME
+        and is_bot_owner(user.id, config)
     )
 
 
@@ -149,8 +148,8 @@ async def remember_bot_chat(event: types.ChatMemberUpdated, db):
 
 @router.message(Command("chats"))
 async def cmd_chats(message: types.Message, bot: Bot, db, config):
-    if not _is_owner(message):
-        return await message.answer("Список чатов доступен только хозяину бота @mortieraxd.", parse_mode=None)
+    if not _is_owner(message, config):
+        return await message.answer("Список чатов доступен только владельцу бота.", parse_mode=None)
     text = await _build_chat_report(bot, db, config)
     if message.chat.type == "private":
         return await message.answer(text, parse_mode=None)
@@ -167,8 +166,8 @@ async def cmd_chats(message: types.Message, bot: Bot, db, config):
 @router.message(Command("allowchat", "addchat"))
 async def cmd_allowchat(message: types.Message, command: CommandObject,
                         bot: Bot, db, config):
-    if not _is_owner(message):
-        return await message.answer("Эта команда доступна только хозяину бота @mortieraxd.", parse_mode=None)
+    if not _is_owner(message, config):
+        return await message.answer("Эта команда доступна только владельцу бота.", parse_mode=None)
     args = (command.args or "").split()
     if len(args) > 1:
         return await message.answer("Использование: /allowchat ID", parse_mode=None)

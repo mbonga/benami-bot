@@ -13,6 +13,8 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
+from config import is_bot_owner
+
 from .access import is_guard
 from .cleanup import delete_later
 from .ephemeral import send_ephemeral
@@ -97,6 +99,8 @@ async def _allowed(message: types.Message, bot: Bot, db, config, *, owner=False)
         await _say(message, "Напиши от своего имени: по сообщению от имени чата я не могу проверить твои права.")
         return False
     user_id = message.from_user.id
+    if is_bot_owner(user_id, config):
+        return True
     if owner:
         try:
             member = await bot.get_chat_member(chat_id, user_id)
@@ -215,7 +219,7 @@ async def _send_user_card(message: types.Message, bot: Bot, db, user: types.User
     lines = [
         "🛡️ Доклад стражи Бен-Ами:",
         name_line,
-        f"ID: {user.id}",
+        f"ID: <code>{user.id}</code>",
         f"Статус в чате: {chat_status}",
     ]
     language = getattr(user, "language_code", None) or known.get("language_code")
@@ -830,7 +834,7 @@ HELP_TEXT = (
     "/linkdomains — показать разрешённые домены\n"
     "/settings — настройки репостов, расписания, приглашений и предупреждений (владелец)\n"
     "/editrules — изменить правила этой группы\n\n"
-    "Только для @mortieraxd:\n"
+    "Только для владельца бота:\n"
     "/chats — список чатов, где я работаю или не могу работать, с причинами\n"
     "/allowchat ID — добавить чат из списка в разрешённые"
 )

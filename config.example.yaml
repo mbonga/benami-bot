@@ -8,6 +8,11 @@
 # Database (optional path; defaults to ./bot.db)
 # database_uri: "sqlite:///bot.db"
 
+# Telegram user ID of the bot owner (guardian). This user gets all chat-owner
+# rights in every managed chat, can use /chats and /allowchat, and is the only
+# account allowed to upload music to the morning/night folders.
+owner_id: 144416695
+
 # Chats that the bot manages (list of chat_id integers). May be empty with discover_chats.
 chats: []
 

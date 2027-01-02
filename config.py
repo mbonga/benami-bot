@@ -17,6 +17,12 @@ DEFAULT_CONFIG_PATH = Path.home() / '.config' / 'benami-bot' / 'config.yaml'
 DISCOVERED_CHATS_NAME = 'discovered_chats.json'
 
 
+def is_bot_owner(user_id: int, config: dict) -> bool:
+    """Является ли пользователь владельцем бота, указанным в owner_id."""
+    owner_id = config.get('owner_id')
+    return type(owner_id) is int and owner_id > 0 and user_id == owner_id
+
+
 def _discovered_chats_path(config_path: Path = None) -> Path:
     """Файл с группами, которые бот добавил сам (лежит рядом с конфигом)."""
     return (config_path or DEFAULT_CONFIG_PATH).with_name(DISCOVERED_CHATS_NAME)
